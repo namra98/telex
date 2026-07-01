@@ -8,11 +8,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::cli::{
-    AttachArgs, CopilotAttachArgs, CopilotCmd, CopilotSessionEndArgs, CopilotTurnGuardArgs, Ctx,
+    AttachArgs, CopilotAttachArgs, CopilotCmd, CopilotPushArgs, CopilotSessionEndArgs,
+    CopilotTurnGuardArgs, Ctx,
 };
 use crate::daemon_ipc::{
     DaemonStatus, MemberStatus, Request, Response, WaiterOutcome, WatchPidSpec,
@@ -30,6 +32,7 @@ pub async fn run(ctx: &Ctx, cmd: CopilotCmd) -> Result<i32> {
         CopilotCmd::Attach(args) => attach(ctx, args).await,
         CopilotCmd::SessionEnd(args) => session_end(ctx, args).await,
         CopilotCmd::TurnGuard(args) => turn_guard(ctx, args).await,
+        CopilotCmd::Push(args) => push(ctx, args).await,
         CopilotCmd::Skill => skill(),
     }
 }
@@ -62,8 +65,43 @@ async fn attach(ctx: &Ctx, args: CopilotAttachArgs) -> Result<i32> {
         watch_pid,
         session_poll_secs: 2,
         no_session_bind: false,
+        on_deliver: None,
+        on_deliver_args: Vec::new(),
+        on_deliver_timeout_ms: 30_000,
+        on_deliver_concurrency: 1,
+        copilot_bridge: args.bridge,
     };
     crate::commands::attach::run(ctx, attach_args).await
+}
+
+async fn push(ctx: &Ctx, args: CopilotPushArgs) -> Result<i32> {
+    let session = args
+        .session
+        .or_else(|| env_nonempty("COPILOT_AGENT_SESSION_ID"))
+        .ok_or_else(|| anyhow::anyhow!("no Copilot session id available for bridge push"))?;
+    let address = ctx
+        .address
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("no recipient address available for bridge push"))?;
+    let message_id = args
+        .message_id
+        .ok_or_else(|| anyhow::anyhow!("no message id available for bridge push"))?;
+    let backend = ctx.backend().await?;
+    let message = backend
+        .get_message(message_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("message {message_id} not found"))?;
+    let prompt = copilot_bridge_prompt(&session, &address, &message);
+    let registry = read_bridge_registry(&session)?;
+    let response = post_bridge_send(&registry, &prompt, &args.mode)?;
+    print_json(&serde_json::json!({
+        "pushed": true,
+        "session_id": session,
+        "address": address,
+        "message_id": message_id,
+        "bridge_response": response,
+    }));
+    Ok(0)
 }
 
 async fn session_end(ctx: &Ctx, args: CopilotSessionEndArgs) -> Result<i32> {
@@ -233,6 +271,132 @@ async fn turn_guard(ctx: &Ctx, args: CopilotTurnGuardArgs) -> Result<i32> {
 fn skill() -> Result<i32> {
     print!("{}", crate::commands::skill::raw_skill());
     Ok(0)
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeRegistry {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    #[serde(rename = "bridgeUrl")]
+    bridge_url: String,
+    token: String,
+}
+
+fn copilot_bridge_prompt(
+    session: &str,
+    delivered_to: &str,
+    message: &crate::model::MessageRow,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str("[TELEX_MESSAGE v1]\n");
+    prompt.push_str(&format!("message_id: {}\n", message.id));
+    prompt.push_str(&format!("thread_id: {}\n", message.thread_id));
+    prompt.push_str(&format!(
+        "from: {}\n",
+        message.from_addr.as_deref().unwrap_or("(unknown)")
+    ));
+    prompt.push_str(&format!("to: {}\n", message.to_addr));
+    prompt.push_str(&format!("delivered_to: {delivered_to}\n"));
+    if let Some(subject) = &message.subject {
+        prompt.push_str(&format!("subject: {subject}\n"));
+    }
+    prompt.push_str(&format!("attention: {}\n", message.attention));
+    prompt.push_str(&format!(
+        "requires_disposition: {}\n\n",
+        message.requires_disposition
+    ));
+    prompt.push_str(&message.body);
+    prompt.push_str("\n\nrequired_action:\n");
+    prompt.push_str("- Handle this Telex message in this Copilot session.\n");
+    prompt.push_str(&format!(
+        "- When finished, disposition it with `telex --address {delivered_to} ack|handle|defer|reject|close --session {session} --id {}` as appropriate.\n",
+        message.id
+    ));
+    prompt.push_str("[/TELEX_MESSAGE]\n");
+    prompt
+}
+
+fn read_bridge_registry(session: &str) -> Result<BridgeRegistry> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("could not determine home directory for bridge registry"))?;
+    let path = home
+        .join(".copilot")
+        .join("session-send-bridge")
+        .join(format!("{}.json", path_token(session)));
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "could not read Copilot bridge registry {}: {e}; reload the telex bridge extension in this session",
+            path.display()
+        )
+    })?;
+    let registry: BridgeRegistry = serde_json::from_str(&text)?;
+    if registry.session_id != session {
+        return Err(anyhow::anyhow!(
+            "bridge registry session mismatch: expected {session}, got {}",
+            registry.session_id
+        ));
+    }
+    Ok(registry)
+}
+
+fn post_bridge_send(
+    registry: &BridgeRegistry,
+    prompt: &str,
+    mode: &str,
+) -> Result<serde_json::Value> {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "prompt": prompt,
+        "mode": mode,
+    }))?;
+    let (host, port, path) = parse_loopback_http_url(&registry.bridge_url)?;
+    let mut stream = TcpStream::connect((host.as_str(), port))?;
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        registry.token,
+        body.len()
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.write_all(&body)?;
+    stream.flush()?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw);
+    let (head, response_body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow::anyhow!("malformed bridge response"))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| anyhow::anyhow!("bridge response missing HTTP status"))?;
+    let json: serde_json::Value = serde_json::from_str(response_body.trim()).unwrap_or_else(|_| {
+        serde_json::json!({
+            "raw": response_body.trim()
+        })
+    });
+    if !(200..300).contains(&status) {
+        return Err(anyhow::anyhow!("bridge push failed with HTTP {status}: {json}"));
+    }
+    Ok(json)
+}
+
+fn parse_loopback_http_url(url: &str) -> Result<(String, u16, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow::anyhow!("bridge URL must use http:// loopback"))?;
+    let (authority, path) = rest
+        .split_once('/')
+        .map(|(a, p)| (a, format!("/{p}")))
+        .unwrap_or((rest, "/".to_string()));
+    let (host, port) = authority
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("bridge URL is missing a port"))?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(anyhow::anyhow!("bridge URL host must be loopback, got {host}"));
+    }
+    let port = port.parse::<u16>()?;
+    Ok((host.to_string(), port, path))
 }
 
 fn read_stdin_payload() -> Option<String> {
@@ -409,12 +573,22 @@ fn evaluate_guard(
     let unarmed = members
         .iter()
         .filter(|member| member.live_waiters_count == 0)
+        .filter(|member| {
+            !member
+                .on_deliver
+                .as_ref()
+                .is_some_and(|handler| handler.configured)
+        })
         .collect::<Vec<_>>();
     let delivered_unacked = members
         .iter()
         .filter(|member| {
             member.pending_unconsumed_count > 0
-                && member.last_waiter_outcome == Some(WaiterOutcome::Message)
+                && (member.last_waiter_outcome == Some(WaiterOutcome::Message)
+                    || member
+                        .on_deliver
+                        .as_ref()
+                        .is_some_and(|handler| handler.last_message_id.is_some()))
         })
         .collect::<Vec<_>>();
     if unarmed.is_empty() && delivered_unacked.is_empty() {
@@ -452,7 +626,7 @@ fn evaluate_guard(
     let nudges = prior_nudges.saturating_add(1);
     let station_list = coverage_summary(&unarmed, &delivered_unacked);
     let guidance = if !unarmed.is_empty() && !delivered_unacked.is_empty() {
-        "Ack handled deliveries, then re-arm `telex wait ... --out-dir <dir>` if still attending, or run `telex detach --address <station>` if done."
+        "Ack handled deliveries, then re-arm `telex wait ... --out-dir <dir>` if using waiters and still attending, or run `telex detach --address <station>` if done."
     } else if !unarmed.is_empty() {
         "Re-arm `telex wait ... --out-dir <dir>` if still attending, or run `telex detach --address <station>` if done."
     } else {
@@ -723,7 +897,7 @@ fn print_json(value: &serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon_ipc::{ProtocolVersion, StationHealth};
+    use crate::daemon_ipc::{StationHealth, current_protocol_version};
     use std::sync::Mutex;
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -764,6 +938,7 @@ mod tests {
             lease_epoch: 1,
             owner_instance_id: "owner".to_string(),
             idle: false,
+            on_deliver: None,
         }
     }
 
@@ -948,7 +1123,7 @@ mod tests {
         let other_store = member_in_store("sqlite:/other.db", "s1", "other-store", 0, 0);
         let active = member("active", 0, 0);
         let status = DaemonStatus {
-            protocol_version: ProtocolVersion { major: 1, minor: 2 },
+            protocol_version: current_protocol_version(),
             daemon_version: "test".to_string(),
             instance_id: "inst".to_string(),
             singleton_key: "singleton".to_string(),

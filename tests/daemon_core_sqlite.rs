@@ -11,7 +11,8 @@ use telex::backend::Backend;
 use telex::daemon::test_support::{self, registered_epoch, TestClientAction, TestDaemon};
 use telex::daemon::{verify_admin_proof, DaemonPaths, SingletonKey};
 use telex::daemon_ipc::{
-    self as proto, send_hello_after_verifier, Request, Response, WatchPidRole, WatchPidSpec,
+    self as proto, send_hello_after_verifier, OnDeliverConfig, Request, Response, StationHealth,
+    WatchPidRole, WatchPidSpec,
 };
 use telex::model::{now_ms, Attention, DeliveryOutcome, EpochClaimResult, NewMessage};
 use tokio::io::{AsyncReadExt, AsyncWrite};
@@ -113,6 +114,67 @@ fn delivery_counts(store_key: &str) -> (i64, i64) {
         )
         .expect("count pending deliveries");
     (total, pending)
+}
+
+fn on_deliver_hook(root: &Path, log: &Path) -> OnDeliverConfig {
+    #[cfg(windows)]
+    {
+        let script = root.join("on-deliver-hook.ps1");
+        std::fs::write(
+            &script,
+            r#"param([string]$Log)
+Add-Content -LiteralPath $Log -Value "$env:TELEX_MESSAGE_ID $env:TELEX_ADDRESS $env:TELEX_SESSION_ID"
+"#,
+        )
+        .expect("write powershell hook");
+        OnDeliverConfig {
+            argv: vec![
+                "powershell.exe".to_string(),
+                "-NoProfile".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-File".to_string(),
+                script.to_string_lossy().into_owned(),
+                log.to_string_lossy().into_owned(),
+            ],
+            timeout_ms: Some(5_000),
+            max_concurrency: Some(1),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = root.join("on-deliver-hook.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s %s %s\\n' \"$TELEX_MESSAGE_ID\" \"$TELEX_ADDRESS\" \"$TELEX_SESSION_ID\" >> \"$1\"\n",
+        )
+        .expect("write shell hook");
+        let mut perms = std::fs::metadata(&script).expect("hook metadata").permissions();
+        perms.set_mode(0o700);
+        std::fs::set_permissions(&script, perms).expect("chmod hook");
+        OnDeliverConfig {
+            argv: vec![
+                script.to_string_lossy().into_owned(),
+                log.to_string_lossy().into_owned(),
+            ],
+            timeout_ms: Some(5_000),
+            max_concurrency: Some(1),
+        }
+    }
+}
+
+async fn wait_for_log(path: &Path, needle: &str) {
+    for _ in 0..80 {
+        if std::fs::read_to_string(path)
+            .map(|text| text.contains(needle))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {needle:?} in {}", path.display());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -232,6 +294,45 @@ async fn section17_03_crash_wait_needs_attach_reregister() {
         daemon.wait(&store, "s1", "addr:a", 1).await,
         Response::Timeout
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_deliver_exec_runs_without_consuming_delivery() {
+    let daemon = TestDaemon::new("on-deliver-exec");
+    let store = daemon.store_key("on-deliver");
+    let log = daemon.root().join("on-deliver.log");
+    let mut register = test_support::register_request(&store, "s1", "addr:a");
+    if let Request::Register { on_deliver, .. } = &mut register {
+        *on_deliver = Some(on_deliver_hook(daemon.root(), &log));
+    }
+    assert_registered(daemon.request(register).await);
+
+    let sent = daemon
+        .request(test_support::send_request(
+            &store, "s1", None, "addr:a", None, "bridge me",
+        ))
+        .await;
+    let message_id = match sent {
+        Response::Sent { receipt } => receipt.id,
+        other => panic!("expected Sent, got {other:?}"),
+    };
+
+    wait_for_log(&log, &format!("{message_id} addr:a s1")).await;
+    assert_eq!(
+        delivery_counts(&store),
+        (1, 1),
+        "on-deliver push must not consume or ack delivery rows"
+    );
+    let status = daemon.status().await;
+    let handler = status.members[0]
+        .on_deliver
+        .as_ref()
+        .expect("handler status");
+    assert!(handler.configured);
+    assert_eq!(handler.last_message_id, Some(message_id));
+    assert_eq!(handler.last_error, None);
+    assert_eq!(status.members[0].station_health, StationHealth::Armed);
+    assert!(!status.deaf_stations.warn);
 }
 
 #[tokio::test]

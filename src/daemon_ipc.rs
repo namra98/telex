@@ -9,7 +9,7 @@ use std::fmt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTOCOL_MAJOR: u16 = 1;
-pub const PROTOCOL_MINOR: u16 = 2;
+pub const PROTOCOL_MINOR: u16 = 3;
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTH_POLICY_VERSION: u16 = 1;
 pub const MAX_JSONL_FRAME_BYTES: usize = 1024 * 1024;
@@ -25,6 +25,7 @@ pub const CAP_LIVENESS_P5: &str = "liveness_p5";
 pub const CAP_STATUS_P5: &str = "status_p5";
 pub const CAP_STATION_LIFECYCLE_P8: &str = "station_lifecycle_p8";
 pub const CAP_WAIT_MIN_ATTENTION_P9: &str = "wait_min_attention_p9";
+pub const CAP_ON_DELIVER_EXEC_P10: &str = "on_deliver_exec_p10";
 
 pub const REQUIRED_CAPABILITIES: &[&str] = &[
     CAP_JSONL,
@@ -37,6 +38,7 @@ pub const REQUIRED_CAPABILITIES: &[&str] = &[
     CAP_STATUS_P5,
     CAP_STATION_LIFECYCLE_P8,
     CAP_WAIT_MIN_ATTENTION_P9,
+    CAP_ON_DELIVER_EXEC_P10,
 ];
 
 pub const ERROR_INCOMPATIBLE: &str = "Incompatible";
@@ -148,6 +150,34 @@ pub struct HelloAck {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnDeliverConfig {
+    pub argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct OnDeliverStatus {
+    pub configured: bool,
+    #[serde(default)]
+    pub running: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_finished_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Register {
@@ -165,6 +195,8 @@ pub enum Request {
         watch_pids: Vec<WatchPidSpec>,
         #[serde(default)]
         recovery: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_deliver: Option<OnDeliverConfig>,
     },
     Detach {
         store_key: String,
@@ -401,6 +433,8 @@ pub struct EpochStatus {
     pub lease_epoch: i64,
     pub owner_instance_id: String,
     pub idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_deliver: Option<OnDeliverStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +489,8 @@ pub struct MemberStatus {
     pub lease_epoch: i64,
     pub owner_instance_id: String,
     pub idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_deliver: Option<OnDeliverStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

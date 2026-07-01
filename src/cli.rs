@@ -153,6 +153,21 @@ pub struct AttachArgs {
     /// Do not convert `$TELEX_SESSION_PID` into a daemon watch-pid.
     #[arg(long)]
     pub no_session_bind: bool,
+    /// Register a no-shell argv handler to run when a pending delivery arrives.
+    #[arg(long, value_name = "PROGRAM")]
+    pub on_deliver: Option<String>,
+    /// Extra argv item for --on-deliver. Repeat to pass multiple arguments.
+    #[arg(long = "on-deliver-arg", value_name = "ARG")]
+    pub on_deliver_args: Vec<String>,
+    /// Kill the on-deliver handler after this many milliseconds.
+    #[arg(long, default_value_t = 30_000)]
+    pub on_deliver_timeout_ms: u64,
+    /// Maximum concurrent on-deliver handlers for this station.
+    #[arg(long, default_value_t = 1)]
+    pub on_deliver_concurrency: usize,
+    /// Shorthand for the Copilot session bridge on-deliver handler.
+    #[arg(long)]
+    pub copilot_bridge: bool,
 }
 
 #[derive(Args)]
@@ -431,6 +446,9 @@ pub enum CopilotCmd {
     /// Handle Copilot agentStop by nudging unarmed attended stations to re-arm or detach.
     #[command(hide = true)]
     TurnGuard(CopilotTurnGuardArgs),
+    /// Push a Telex delivery into the current Copilot session bridge.
+    #[command(hide = true)]
+    Push(CopilotPushArgs),
     /// Print the canonical embedded telex skill for plugin consumers.
     #[command(hide = true)]
     Skill,
@@ -453,6 +471,9 @@ pub struct CopilotAttachArgs {
     /// Occupant identity recorded on the lease (default: session host/pid).
     #[arg(long)]
     pub occupant: Option<String>,
+    /// Register the session-send bridge on-deliver handler.
+    #[arg(long)]
+    pub bridge: bool,
 }
 
 #[derive(Args)]
@@ -467,6 +488,19 @@ pub struct CopilotTurnGuardArgs {
     /// Stable Copilot session identity; defaults to hook stdin or COPILOT_AGENT_SESSION_ID.
     #[arg(long)]
     pub session: Option<String>,
+}
+
+#[derive(Args)]
+pub struct CopilotPushArgs {
+    /// Stable Copilot session identity; defaults to TELEX_SESSION_ID or COPILOT_AGENT_SESSION_ID.
+    #[arg(long, env = "TELEX_SESSION_ID")]
+    pub session: Option<String>,
+    /// Message id to push; defaults to TELEX_MESSAGE_ID from daemon on-deliver.
+    #[arg(long, env = "TELEX_MESSAGE_ID")]
+    pub message_id: Option<i64>,
+    /// Copilot bridge send mode.
+    #[arg(long, default_value = "enqueue")]
+    pub mode: String,
 }
 
 #[derive(Args)]
@@ -743,6 +777,24 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Copilot(CopilotCmd::TurnGuard(_))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["telex", "copilot", "push", "--message-id", "42"])
+                .unwrap()
+                .command,
+            Command::Copilot(CopilotCmd::Push(CopilotPushArgs {
+                message_id: Some(42),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["telex", "--address", "addr:a", "attach", "--copilot-bridge"])
+                .unwrap()
+                .command,
+            Command::Attach(AttachArgs {
+                copilot_bridge: true,
+                ..
+            })
         ));
     }
 

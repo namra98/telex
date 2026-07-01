@@ -67,6 +67,21 @@ fn hook_manifest_wires_session_end_and_agent_stop_to_hidden_rust_adapter() {
 }
 
 #[test]
+fn project_extension_installs_telex_session_bridge() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let extension = root
+        .join(".github")
+        .join("extensions")
+        .join("telex-session-bridge")
+        .join("extension.mjs");
+    let text = std::fs::read_to_string(&extension).expect("read bridge extension");
+    assert!(text.contains("joinSession"));
+    assert!(text.contains("session.send"));
+    assert!(text.contains(".copilot"));
+    assert!(text.contains("session-send-bridge"));
+}
+
+#[test]
 fn plugin_skill_mirror_matches_root_skill_exactly() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut skill_files = Vec::new();

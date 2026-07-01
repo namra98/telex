@@ -11,13 +11,13 @@ use crate::backend::Backend;
 use crate::daemon_ipc::{
     self as proto, current_protocol_version, read_json_line, write_json_line, DaemonStatus,
     DeafStationStatus, EpochStatus, HandshakeError, HelloAck, IdleStationStatus, LiveWaiterStatus,
-    MemberStatus, NeedsAttachReason, RecentErrorStatus, Request, Response, RetentionStatus,
-    SentReceipt, StationHealth, StoreStatus, WaiterOutcome, WatchPidRole, WatchPidSpec,
-    WatchPidStatus,
+    MemberStatus, NeedsAttachReason, OnDeliverConfig, OnDeliverStatus, RecentErrorStatus, Request,
+    Response, RetentionStatus, SentReceipt, StationHealth, StoreStatus, WaiterOutcome,
+    WatchPidRole, WatchPidSpec, WatchPidStatus,
 };
 use crate::model::{
     cc_recipients, delivery_role, now_ms, requires_disposition_for_recipient, Attention,
-    DeliveryOutcome, EpochClaimResult, NewMessage, STATUS_RETIRED,
+    DeliveryOutcome, EpochClaimResult, MessageRow, NewMessage, STATUS_RETIRED,
 };
 #[cfg(feature = "postgres")]
 use anyhow::Context;
@@ -25,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -51,6 +50,10 @@ const RECENT_DELIVERY_HEALTH_GRACE_MS: i64 = 2 * 60 * 1000;
 const DEFAULT_RETENTION_WARN_ROWS: i64 = 100_000;
 const DEFAULT_IDLE_STATION_WARN: usize = 1_000;
 const DEFAULT_DEAF_WARN_MS: i64 = 2 * 60 * 1000;
+const DEFAULT_ON_DELIVER_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_ON_DELIVER_MAX_CONCURRENCY: usize = 1;
+const DEFAULT_ON_DELIVER_REDELIVERY_MS: i64 = 5 * 60 * 1000;
+static NEXT_ON_DELIVER_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
 
@@ -370,6 +373,60 @@ struct MemberRecord {
     last_waiter_detail: Option<String>,
     last_waiter_pid: Option<u32>,
     last_delivered_message_id: Option<i64>,
+    on_deliver: Option<OnDeliverRecord>,
+}
+
+#[derive(Clone, Debug)]
+struct OnDeliverRecord {
+    generation: u64,
+    argv: Vec<String>,
+    timeout_ms: u64,
+    max_concurrency: usize,
+    running: usize,
+    inflight_message_ids: BTreeSet<i64>,
+    attempted_message_ids: BTreeMap<i64, i64>,
+    queued_messages: VecDeque<MessageRow>,
+    last_message_id: Option<i64>,
+    last_started_at_ms: Option<i64>,
+    last_finished_at_ms: Option<i64>,
+    last_exit_code: Option<i32>,
+    last_error: Option<String>,
+}
+
+impl OnDeliverRecord {
+    fn from_config(config: OnDeliverConfig) -> Self {
+        Self {
+            generation: NEXT_ON_DELIVER_GENERATION.fetch_add(1, Ordering::Relaxed),
+            argv: config.argv,
+            timeout_ms: config.timeout_ms.unwrap_or(DEFAULT_ON_DELIVER_TIMEOUT_MS),
+            max_concurrency: config
+                .max_concurrency
+                .unwrap_or(DEFAULT_ON_DELIVER_MAX_CONCURRENCY)
+                .max(1),
+            running: 0,
+            inflight_message_ids: BTreeSet::new(),
+            attempted_message_ids: BTreeMap::new(),
+            queued_messages: VecDeque::new(),
+            last_message_id: None,
+            last_started_at_ms: None,
+            last_finished_at_ms: None,
+            last_exit_code: None,
+            last_error: None,
+        }
+    }
+
+    fn status(&self) -> OnDeliverStatus {
+        OnDeliverStatus {
+            configured: true,
+            running: self.running,
+            max_concurrency: Some(self.max_concurrency),
+            last_message_id: self.last_message_id,
+            last_started_at_ms: self.last_started_at_ms,
+            last_finished_at_ms: self.last_finished_at_ms,
+            last_exit_code: self.last_exit_code,
+            last_error: self.last_error.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -513,7 +570,7 @@ impl DaemonState {
                     .get(&(member.store_key.clone(), member.address.clone()))
                     .copied()
                     .unwrap_or(0);
-                if !member.idle && live_waiters_count == 0 {
+                if !member.idle && live_waiters_count == 0 && member.on_deliver.is_none() {
                     member.unattended_since_ms.get_or_insert(now);
                     if pending > 0 {
                         member.unattended_with_backlog_since_ms.get_or_insert(now);
@@ -544,6 +601,7 @@ impl DaemonState {
                 lease_epoch: m.lease_epoch,
                 owner_instance_id: m.owner_instance_id.clone(),
                 idle: m.idle,
+                on_deliver: m.on_deliver.clone(),
             })
             .collect();
         let idle_count = members.iter().filter(|m| m.idle).count();
@@ -663,10 +721,28 @@ impl DaemonState {
         let now = now_ms();
         let mut members = self.members.lock().unwrap();
         for member in members.values_mut().filter(|m| {
-            m.store_key == store_key && m.address == address && !m.idle && m.waiters == 0
+            m.store_key == store_key
+                && m.address == address
+                && !m.idle
+                && m.waiters == 0
+                && m.on_deliver.is_none()
         }) {
             member.unattended_since_ms.get_or_insert(now);
             member.unattended_with_backlog_since_ms.get_or_insert(now);
+        }
+    }
+
+    fn prune_on_deliver_queue(&self, store_key: &str, address: &str, message_id: i64) {
+        let mut members = self.members.lock().unwrap();
+        for member in members.values_mut().filter(|m| {
+            m.store_key == store_key && m.address == address && !m.idle
+        }) {
+            if let Some(handler) = member.on_deliver.as_mut() {
+                handler
+                    .queued_messages
+                    .retain(|queued| queued.id != message_id);
+                handler.attempted_message_ids.remove(&message_id);
+            }
         }
     }
 
@@ -1221,6 +1297,7 @@ impl MemberRecord {
             lease_epoch: self.lease_epoch,
             owner_instance_id: self.owner_instance_id.clone(),
             idle: self.idle,
+            on_deliver: self.on_deliver.as_ref().map(OnDeliverRecord::status),
         }
     }
 
@@ -1237,6 +1314,12 @@ impl MemberRecord {
         }
         if live_waiters_count > 0 {
             return (StationHealth::Armed, None);
+        }
+        if self.on_deliver.is_some() {
+            return (
+                StationHealth::Armed,
+                Some("station has an on-deliver handler".to_string()),
+            );
         }
         if self.last_waiter_outcome == Some(WaiterOutcome::Message) {
             if let Some(exit_at) = self.last_waiter_exit_at_ms {
@@ -2063,7 +2146,7 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
                 continue;
             }
         };
-        match backend
+        let heartbeat_ok = match backend
             .heartbeat_epoch(
                 &member.address,
                 &member.owner_instance_id,
@@ -2071,9 +2154,10 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
             )
             .await
         {
-            Ok(true) => {}
+            Ok(true) => true,
             Ok(false) => {
                 self_demote_member(&state, &member, "epoch heartbeat returned 0 rows");
+                false
             }
             Err(e) => {
                 state.push_recent_error(
@@ -2083,7 +2167,11 @@ async fn heartbeat_members_once(state: Arc<DaemonState>) {
                         member.store_key, member.address, member.lease_epoch
                     ),
                 );
+                false
             }
+        };
+        if heartbeat_ok {
+            schedule_on_deliver_backlog(state.clone(), backend, &member).await;
         }
     }
 }
@@ -2401,6 +2489,7 @@ async fn handle_request(state: Arc<DaemonState>, request: Request) -> (Response,
             tags,
             watch_pids,
             recovery,
+            on_deliver,
         } => {
             register_member(
                 state.clone(),
@@ -2413,6 +2502,7 @@ async fn handle_request(state: Arc<DaemonState>, request: Request) -> (Response,
                 tags,
                 watch_pids,
                 recovery,
+                on_deliver,
             )
             .await
         }
@@ -2527,6 +2617,7 @@ async fn register_member(
     tags: Option<String>,
     watch_pids: Vec<WatchPidSpec>,
     recovery: bool,
+    on_deliver: Option<OnDeliverConfig>,
 ) -> Response {
     if state.is_draining() {
         return proto::error_response(proto::ERROR_NOT_RUNNING, "daemon is draining");
@@ -2549,6 +2640,11 @@ async fn register_member(
                 refreshed.scope = scope;
                 refreshed.tags = tags;
                 refreshed.watch_pids = watch_pids;
+                if let Some(on_deliver) = on_deliver.clone() {
+                    refreshed.on_deliver = Some(OnDeliverRecord::from_config(on_deliver));
+                } else if !recovery {
+                    refreshed.on_deliver = None;
+                }
                 refreshed.idle = false;
                 refreshed.idle_rearmable = false;
                 state.check_session_id_reuse_tripwire(&refreshed);
@@ -2556,6 +2652,7 @@ async fn register_member(
                     state.clear_definite_session_end(&store_key, &session_id);
                 }
                 state.insert_member(refreshed.clone());
+                schedule_on_deliver_backlog(state.clone(), backend, &refreshed).await;
                 return Response::Registered {
                     lease_epoch: refreshed.lease_epoch,
                     owner_instance_id: refreshed.owner_instance_id,
@@ -2720,15 +2817,268 @@ async fn register_member(
         last_waiter_detail: None,
         last_waiter_pid: None,
         last_delivered_message_id: None,
+        on_deliver: on_deliver.map(OnDeliverRecord::from_config),
     };
     state.check_session_id_reuse_tripwire(&record);
     if !recovery {
         state.clear_definite_session_end(&store_key, &session_id);
     }
-    state.insert_member(record);
+    state.insert_member(record.clone());
+    schedule_on_deliver_backlog(state.clone(), backend, &record).await;
     Response::Registered {
         lease_epoch: claimed.lease_epoch,
         owner_instance_id: claimed.owner_instance_id,
+    }
+}
+
+async fn schedule_on_deliver_backlog(
+    state: Arc<DaemonState>,
+    backend: Arc<dyn Backend>,
+    member: &MemberRecord,
+) {
+    if member.on_deliver.is_none() || member.idle {
+        return;
+    }
+    let rows = match backend.fetch_undelivered(&member.address).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            state.push_recent_error(
+                "OnDeliver",
+                format!(
+                    "fetching pending delivery backlog for {} {} failed: {e:#}",
+                    member.store_key, member.address
+                ),
+            );
+            return;
+        }
+    };
+    for row in rows {
+        schedule_on_deliver_for_member(state.clone(), member, &row);
+    }
+}
+
+fn schedule_on_deliver_for_recipients(
+    state: Arc<DaemonState>,
+    store_key: &str,
+    message: &MessageRow,
+) {
+    let members = state.members_snapshot();
+    for member in members.iter().filter(|member| {
+        member.store_key == store_key && member.address == message.to_addr && !member.idle
+    }) {
+        schedule_on_deliver_for_member(state.clone(), member, message);
+    }
+}
+
+fn schedule_on_deliver_for_member(
+    state: Arc<DaemonState>,
+    member: &MemberRecord,
+    message: &MessageRow,
+) {
+    let key = DaemonState::member_key(&member.store_key, &member.session_id, &member.address);
+    let launch = {
+        let mut members = state.members.lock().unwrap();
+        let Some(current) = members.get_mut(&key) else {
+            return;
+        };
+        if current.idle {
+            return;
+        }
+        {
+            let Some(handler) = current.on_deliver.as_mut() else {
+                return;
+            };
+            if handler.inflight_message_ids.contains(&message.id) {
+                return;
+            }
+            if let Some(attempted_at_ms) = handler.attempted_message_ids.get(&message.id) {
+                if now_ms().saturating_sub(*attempted_at_ms) < DEFAULT_ON_DELIVER_REDELIVERY_MS {
+                    return;
+                }
+            }
+            if handler.running >= handler.max_concurrency {
+                if !handler
+                    .queued_messages
+                    .iter()
+                    .any(|queued| queued.id == message.id)
+                {
+                    handler.queued_messages.push_back(message.clone());
+                }
+                return;
+            }
+            if handler.argv.is_empty() || handler.argv[0].trim().is_empty() {
+                handler.last_error = Some("on-deliver argv is empty".to_string());
+                return;
+            }
+        }
+        prepare_on_deliver_launch(key, current, message.clone())
+    };
+    tokio::spawn(run_on_deliver_handler(state, launch));
+}
+
+fn prepare_on_deliver_launch(
+    key: MemberKey,
+    member: &mut MemberRecord,
+    message: MessageRow,
+) -> OnDeliverLaunch {
+    let handler = member
+        .on_deliver
+        .as_mut()
+        .expect("prepare_on_deliver_launch requires handler");
+    handler.running += 1;
+    handler.inflight_message_ids.insert(message.id);
+    handler.attempted_message_ids.insert(message.id, now_ms());
+    handler.last_message_id = Some(message.id);
+    handler.last_started_at_ms = Some(now_ms());
+    handler.last_finished_at_ms = None;
+    handler.last_exit_code = None;
+    handler.last_error = None;
+    OnDeliverLaunch {
+        key,
+        generation: handler.generation,
+        argv: handler.argv.clone(),
+        timeout_ms: handler.timeout_ms,
+        message,
+        delivered_to: member.address.clone(),
+        session_id: member.session_id.clone(),
+        store_key: member.store_key.clone(),
+    }
+}
+
+#[derive(Debug)]
+struct OnDeliverLaunch {
+    key: MemberKey,
+    generation: u64,
+    argv: Vec<String>,
+    timeout_ms: u64,
+    message: MessageRow,
+    delivered_to: String,
+    session_id: String,
+    store_key: String,
+}
+
+async fn run_on_deliver_handler(state: Arc<DaemonState>, launch: OnDeliverLaunch) {
+    let mut command = tokio::process::Command::new(&launch.argv[0]);
+    command
+        .args(&launch.argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env("TELEX_STORE_KEY", &launch.store_key)
+        .env("TELEX_SESSION_ID", &launch.session_id)
+        .env("TELEX_ADDRESS", &launch.delivered_to)
+        .env("TELEX_MESSAGE_ID", launch.message.id.to_string())
+        .env("TELEX_THREAD_ID", launch.message.thread_id.to_string())
+        .env("TELEX_MESSAGE_TO", &launch.message.to_addr)
+        .env("TELEX_DELIVERED_TO", &launch.delivered_to)
+        .env(
+            "TELEX_DELIVERY_ROLE",
+            delivery_role(
+                &launch.delivered_to,
+                &launch.message.to_addr,
+                launch.message.cc.as_deref(),
+            ),
+        )
+        .env("TELEX_ATTENTION", &launch.message.attention)
+        .env(
+            "TELEX_REQUIRES_DISPOSITION",
+            launch.message.requires_disposition.to_string(),
+        );
+    if let Some(from) = &launch.message.from_addr {
+        command.env("TELEX_MESSAGE_FROM", from);
+    }
+    if let Some(subject) = &launch.message.subject {
+        command.env("TELEX_MESSAGE_SUBJECT", subject);
+    }
+    let result = match command.spawn() {
+        Ok(mut child) => {
+            let timeout = Duration::from_millis(launch.timeout_ms.max(1));
+            match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(Ok(status)) => OnDeliverResult {
+                    exit_code: status.code(),
+                    error: (!status.success()).then(|| {
+                        format!(
+                            "on-deliver handler exited with {}",
+                            status
+                                .code()
+                                .map(|code| code.to_string())
+                                .unwrap_or_else(|| "signal".to_string())
+                        )
+                    }),
+                },
+                Ok(Err(e)) => OnDeliverResult {
+                    exit_code: None,
+                    error: Some(format!("waiting for on-deliver handler failed: {e}")),
+                },
+                Err(_) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    OnDeliverResult {
+                        exit_code: None,
+                        error: Some(format!(
+                            "on-deliver handler timed out after {} ms",
+                            launch.timeout_ms
+                        )),
+                    }
+                }
+            }
+        }
+        Err(e) => OnDeliverResult {
+            exit_code: None,
+            error: Some(format!("spawning on-deliver handler failed: {e}")),
+        },
+    };
+    finish_on_deliver_handler(
+        &state,
+        launch.key,
+        launch.generation,
+        launch.message.id,
+        result,
+    );
+}
+
+#[derive(Debug)]
+struct OnDeliverResult {
+    exit_code: Option<i32>,
+    error: Option<String>,
+}
+
+fn finish_on_deliver_handler(
+    state: &Arc<DaemonState>,
+    key: MemberKey,
+    generation: u64,
+    message_id: i64,
+    result: OnDeliverResult,
+) {
+    let next = {
+        let mut members = state.members.lock().unwrap();
+        let Some(member) = members.get_mut(&key) else {
+            return;
+        };
+        let member_idle = member.idle;
+        let queued = {
+            let Some(handler) = member.on_deliver.as_mut() else {
+                return;
+            };
+            if handler.generation != generation {
+                return;
+            }
+            handler.running = handler.running.saturating_sub(1);
+            handler.inflight_message_ids.remove(&message_id);
+            handler.last_finished_at_ms = Some(now_ms());
+            handler.last_exit_code = result.exit_code;
+            handler.last_error = result.error;
+            let can_launch_next = !member_idle && handler.running < handler.max_concurrency;
+            if can_launch_next {
+                handler.queued_messages.pop_front()
+            } else {
+                None
+            }
+        };
+        queued.map(|message| prepare_on_deliver_launch(key, member, message))
+    };
+    if let Some(launch) = next {
+        tokio::spawn(run_on_deliver_handler(state.clone(), launch));
     }
 }
 
@@ -3401,6 +3751,8 @@ async fn ack_message(
                     &member,
                     "ack mark_consumed_if_current_owner returned NotOwner",
                 );
+            } else {
+                state.prune_on_deliver_queue(&store_key, &address, message_id);
             }
             Response::Ack {
                 message: Some("ack".to_string()),
@@ -3517,6 +3869,7 @@ async fn send_message(
         );
     }
     state.note_backlog_for_unattended_address(&store_key, &to_addr);
+    schedule_on_deliver_for_recipients(state.clone(), &store_key, &row);
     let occupied = state.has_address_member(&store_key, &to_addr);
     Response::Sent {
         receipt: SentReceipt {
@@ -3624,6 +3977,7 @@ async fn reply_message(
         );
     }
     state.note_backlog_for_unattended_address(&store_key, &to);
+    schedule_on_deliver_for_recipients(state.clone(), &store_key, &row);
     let occupied = state.has_address_member(&store_key, &to);
     Response::Sent {
         receipt: SentReceipt {
@@ -3829,6 +4183,7 @@ mod p3_tests {
             tags: Some("p3".to_string()),
             watch_pids: vec![WatchPidSpec::anchor(42)],
             recovery: false,
+            on_deliver: None,
         }
     }
 
@@ -6291,6 +6646,7 @@ pub mod test_support {
             tags: Some("section17".to_string()),
             watch_pids,
             recovery: false,
+            on_deliver: None,
         }
     }
 
