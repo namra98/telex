@@ -198,6 +198,14 @@ proof still use the ordinary client inside that attempt and can queue behind
 command/status work. Readers can also queue SQL on the shared candidate
 connection.
 
+The candidate fetch's `materialization` phase restores only the delivery rows
+its reads can return: missing direct rows for the waiting address (bounded by
+the `messages(to_addr, id)` index) and, for `--wake-on-cc` waiters, missing CC
+rows created after the wait's CC lower bound. It does not run the whole-recipient
+CC materialization used by inbox and ack paths, whose CC predicate cannot use an
+index and scanned every message on each wake, so poll cost grew with relay
+history until fetches exhausted the recovery budget.
+
 The unchanged recovery and idle deadlines bound the caller's await, not
 server-side SQL execution or lock waits. Dropping the timed fetch does not itself
 cancel already-submitted SQL or close the shared retained driver. Submitted work

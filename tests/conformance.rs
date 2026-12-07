@@ -1998,6 +1998,136 @@ mod postgres_fixture {
         }
     }
 
+    /// Pull waiters fetch candidates on every wake. Materializing missing delivery rows there
+    /// once scanned every message (the CC predicate cannot use an index), so poll cost grew with
+    /// relay history until it exhausted the fixed wait recovery grace (`phase=materialization`).
+    /// The fetch must still restore rows a legacy writer left missing, without that scan.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_wait_candidate_fetch_materializes_without_scanning_messages() {
+        use telex::backend::WaitFetchOptions;
+
+        let Some(cfg) = pg_test_config("wait materialization scan test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_waitscan_{}", unique_suffix())).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+        let scans = format!(
+            "SELECT COALESCE(seq_scan, 0) AS seq, COALESCE(idx_scan, 0) AS idx
+             FROM pg_stat_user_tables WHERE schemaname = '{schema}' AND relname = 'messages'"
+        );
+        let read_scans = |cfg: tokio_postgres::Config, sql: String| async move {
+            let row = admin_row(&cfg, &sql).await?;
+            anyhow::Ok((row.get::<_, i64>("seq"), row.get::<_, i64>("idx")))
+        };
+        // Sessions flush table statistics asynchronously (at the latest when they exit).
+        let settled_scans = |cfg: tokio_postgres::Config, sql: String, floor: i64| async move {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut last = read_scans(cfg.clone(), sql.clone()).await?;
+            loop {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let next = read_scans(cfg.clone(), sql.clone()).await?;
+                if (next == last && next.1 > floor) || std::time::Instant::now() >= deadline {
+                    break anyhow::Ok(next);
+                }
+                last = next;
+            }
+        };
+
+        let outcome: anyhow::Result<_> = async {
+            // Relay history for other stations, some of it CC'ing the waiter.
+            admin_exec(
+                &cfg,
+                &format!(
+                    "INSERT INTO {schema}.messages(to_addr, cc, body, sent_at_ms, created_at_ms)
+                     SELECT 'other:' || (g % 100),
+                            CASE WHEN g % 10 = 0 THEN 'other:1,scan:w' END,
+                            'history', g, g
+                     FROM generate_series(1, 20000) g;
+                     INSERT INTO {schema}.deliveries(message_id, recipient, delivered_at_ms,
+                                                     consumed_at_ms)
+                     SELECT id, to_addr, created_at_ms, created_at_ms FROM {schema}.messages;
+                     INSERT INTO {schema}.deliveries(message_id, recipient, delivered_at_ms,
+                                                     consumed_at_ms)
+                     SELECT id, 'scan:w', created_at_ms, created_at_ms
+                     FROM {schema}.messages WHERE cc IS NOT NULL;"
+                ),
+            )
+            .await?;
+            let backend = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            backend.ensure_address("scan:w", None, None, None).await?;
+            let direct = backend.insert_message(&new_msg("scan:w")).await?;
+            let mut cc = new_msg("other:2");
+            cc.cc = Some("scan:w".to_string());
+            let cc = backend.insert_message(&cc).await?;
+            // A legacy writer stored these messages without delivery rows.
+            admin_exec(
+                &cfg,
+                &format!(
+                    "DELETE FROM {schema}.deliveries
+                     WHERE recipient = 'scan:w' AND message_id IN ({}, {});
+                     ANALYZE {schema}.messages; ANALYZE {schema}.deliveries;",
+                    direct.id, cc.id
+                ),
+            )
+            .await?;
+            drop(backend);
+
+            let waiter = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            let before = settled_scans(cfg.clone(), scans.clone(), -1).await?;
+            let primary = waiter
+                .fetch_wait_candidates(
+                    "scan:w",
+                    WaitFetchOptions {
+                        wake_on_cc: false,
+                        cc_after_ms: 0,
+                    },
+                )
+                .await?;
+            drop(waiter);
+            let after = settled_scans(cfg.clone(), scans.clone(), before.1).await?;
+
+            let cc_waiter = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            let with_cc = cc_waiter
+                .fetch_wait_candidates(
+                    "scan:w",
+                    WaitFetchOptions {
+                        wake_on_cc: true,
+                        cc_after_ms: cc.created_at_ms - 1,
+                    },
+                )
+                .await?;
+            Ok((direct.id, cc.id, primary, before, after, with_cc))
+        }
+        .await;
+
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        let (direct_id, cc_id, primary, before, after, with_cc) =
+            outcome.expect("wait materialization scenario");
+        assert_eq!(
+            primary
+                .iter()
+                .map(|candidate| (candidate.message.id, candidate.notification_only))
+                .collect::<Vec<_>>(),
+            vec![(direct_id, false)],
+            "the legacy direct message is materialized as the only primary candidate"
+        );
+        assert!(after.1 > before.1, "the waiter's index scans were observed");
+        assert_eq!(
+            after.0, before.0,
+            "fetching wait candidates must not sequentially scan messages"
+        );
+        assert_eq!(
+            with_cc
+                .iter()
+                .map(|candidate| (candidate.message.id, candidate.notification_only))
+                .collect::<Vec<_>>(),
+            vec![(direct_id, false), (cc_id, true)],
+            "wake-on-CC still materializes a recent legacy CC delivery"
+        );
+    }
+
     /// The documented runtime-role grants cover every backend operation: the whole battery,
     /// with the owner setting each store up and a runtime role running the scenarios.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

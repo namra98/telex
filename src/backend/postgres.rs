@@ -853,6 +853,63 @@ async fn materialize_pending_delivery_rows_for_recipient(
     Ok(())
 }
 
+/// Wait-path materialization of missing direct delivery rows. The full recipient
+/// materialization above cannot use an index (its CC predicate unnests every message's `cc`),
+/// so it scans all of `messages` on every call; on a long-lived relay that made each wait poll
+/// cost grow with history until it exhausted the wait recovery grace. Primary wait candidates
+/// are only unconsumed rows, and CC rows are materialized already consumed, so the primary read
+/// needs only direct rows, which `messages_to_id_idx` bounds to this recipient's messages.
+async fn materialize_pending_direct_delivery_rows_for_recipient(
+    client: &tokio_postgres::Client,
+    recipient: &str,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
+             SELECT m.id, $1, m.created_at_ms, NULL
+             FROM messages m
+             WHERE m.to_addr=$1
+               AND NOT EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_id=m.id AND d.recipient=$1
+               )
+             ON CONFLICT(message_id, recipient) DO NOTHING",
+            &[&recipient],
+        )
+        .await?;
+    Ok(())
+}
+
+/// Wait-path materialization of missing CC delivery rows that a wake-on-CC read could return:
+/// those rows are materialized with `delivered_at_ms = created_at_ms`, and the CC read only
+/// returns rows delivered after `after_ms`.
+async fn materialize_recent_cc_delivery_rows_for_recipient(
+    client: &tokio_postgres::Client,
+    recipient: &str,
+    after_ms: i64,
+) -> Result<()> {
+    client
+        .execute(
+            "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
+             SELECT m.id, $1, m.created_at_ms, m.created_at_ms
+             FROM messages m
+             WHERE m.created_at_ms > $2
+               AND m.to_addr <> $1
+               AND EXISTS (
+                   SELECT 1 FROM unnest(string_to_array(COALESCE(m.cc, ''), ',')) AS cc_addr
+                   WHERE btrim(cc_addr) = $1
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_id=m.id AND d.recipient=$1
+               )
+             ON CONFLICT(message_id, recipient) DO NOTHING",
+            &[&recipient, &after_ms],
+        )
+        .await?;
+    Ok(())
+}
+
 async fn materialize_pending_delivery_rows_for_recipient_tx(
     tx: &Transaction<'_>,
     recipient: &str,
@@ -2647,7 +2704,15 @@ impl Backend for PgBackend {
             let connection = self.candidate_client(progress).await?;
             let client = &connection.client;
             progress.set(WaitFetchPhase::Materialization);
-            materialize_pending_delivery_rows_for_recipient(client, address).await?;
+            materialize_pending_direct_delivery_rows_for_recipient(client, address).await?;
+            if options.wake_on_cc {
+                materialize_recent_cc_delivery_rows_for_recipient(
+                    client,
+                    address,
+                    options.cc_after_ms,
+                )
+                .await?;
+            }
             progress.set(WaitFetchPhase::PrimaryRead);
             let terminal = terminal_dispositions_sql_list();
             let primary_sql = format!(
