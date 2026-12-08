@@ -2931,41 +2931,36 @@ async fn postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phas
 
     let (blocker, connection) = cfg.connect(make_tls().unwrap()).await.unwrap();
     let driver = tokio::spawn(connection);
-    for (table, phase) in [
-        ("deliveries", "materialization"),
-        ("application_state_version", "primary-read"),
-    ] {
-        blocker
-            .batch_execute(&format!(
-                "BEGIN; LOCK TABLE {schema}.{table} IN ACCESS EXCLUSIVE MODE"
-            ))
-            .await
-            .unwrap();
-        let response = daemon.wait(&store, "s0", "addr:case0", 10_000).await;
-        blocker.batch_execute("ROLLBACK").await.unwrap();
-        let detail = match response {
-            Response::Error { code, message, .. } => {
-                assert_eq!(code, proto::ERROR_BACKEND_UNAVAILABLE);
-                assert!(message.contains(&format!("phase={phase}")), "{message}");
-                assert!(message.contains("recovery_grace_ms=3000"), "{message}");
-                message
-            }
-            other => panic!("expected bounded {phase} exhaustion: {other:?}"),
-        };
-        let status = daemon.status().await;
-        let member = status
-            .members
-            .iter()
-            .find(|m| m.session_id == "s0")
-            .unwrap();
-        assert_eq!(member.last_waiter_detail.as_deref(), Some(detail.as_str()));
-        assert_eq!(member.last_waiter_exit_code, Some(7));
-        assert_eq!(member.live_waiters_count, 0);
-        assert_eq!(
-            serde_json::to_value(member.station_health).unwrap(),
-            serde_json::json!("unattended")
-        );
-    }
+    blocker
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE {schema}.deliveries IN ACCESS EXCLUSIVE MODE"
+        ))
+        .await
+        .unwrap();
+    let response = daemon.wait(&store, "s0", "addr:case0", 10_000).await;
+    blocker.batch_execute("ROLLBACK").await.unwrap();
+    let detail = match response {
+        Response::Error { code, message, .. } => {
+            assert_eq!(code, proto::ERROR_BACKEND_UNAVAILABLE);
+            assert!(message.contains("phase=primary-read"), "{message}");
+            assert!(message.contains("recovery_grace_ms=3000"), "{message}");
+            message
+        }
+        other => panic!("expected bounded primary-read exhaustion: {other:?}"),
+    };
+    let status = daemon.status().await;
+    let member = status
+        .members
+        .iter()
+        .find(|m| m.session_id == "s0")
+        .unwrap();
+    assert_eq!(member.last_waiter_detail.as_deref(), Some(detail.as_str()));
+    assert_eq!(member.last_waiter_exit_code, Some(7));
+    assert_eq!(member.live_waiters_count, 0);
+    assert_eq!(
+        serde_json::to_value(member.station_health).unwrap(),
+        serde_json::json!("unattended")
+    );
     proxy.set_connect_delay(5_700);
     let pids = blocker
         .query(

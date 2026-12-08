@@ -696,13 +696,7 @@ async fn postgres_wait_recovery_historical_and_current_process_outcomes() {
         );
         control
             .batch_execute(&format!(
-                "SET search_path TO {}, public;
-             CREATE FUNCTION fail_wait_fetch() RETURNS trigger AS $$
-             BEGIN RAISE EXCEPTION 'isolated wait recovery fault' USING ERRCODE='57P01'; END
-             $$ LANGUAGE plpgsql;
-             CREATE TRIGGER fail_wait_fetch BEFORE INSERT ON deliveries
-             FOR EACH ROW EXECUTE FUNCTION fail_wait_fetch();
-             DELETE FROM deliveries WHERE recipient='addr:pull';",
+                "BEGIN; LOCK TABLE {}.application_state_version IN ACCESS EXCLUSIVE MODE",
                 fixture.schema,
             ))
             .await
@@ -745,6 +739,10 @@ async fn postgres_wait_recovery_historical_and_current_process_outcomes() {
         );
         assert!(!out_dir.join("message.json").exists());
         assert!(!out_dir.join("delivery.json").exists());
+        assert!(artifacts["detail"]
+            .as_str()
+            .unwrap()
+            .contains("phase=primary-read"));
         assert!(outcome.stderr.contains(if legacy {
             "BackendUnavailable"
         } else {
@@ -812,13 +810,13 @@ async fn postgres_wait_recovery_historical_and_current_process_outcomes() {
             assert_eq!(member["last_waiter_detail"], artifacts["detail"]);
             assert_eq!(member["last_waiter_pid"], outcome.pid);
         }
-        control
-            .batch_execute(&format!(
-                "DROP TRIGGER fail_wait_fetch ON {}.deliveries",
-                fixture.schema
-            ))
-            .await
-            .unwrap();
+        control.batch_execute("ROLLBACK").await.unwrap();
+        let recovered = fixture.run("command", &["wait", "--timeout-ms", "8000"], 0);
+        assert!(
+            recovered.stdout.contains("preserved message"),
+            "{}",
+            recovered.stdout
+        );
         fixture.stop();
         control
             .batch_execute(&format!("DROP SCHEMA {} CASCADE", fixture.schema))

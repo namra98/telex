@@ -1195,6 +1195,7 @@ mod sqlite_fixture {
 mod postgres_fixture {
     use super::*;
     use telex::backend::postgres::{make_tls, sanitize_ident, PgBackend};
+    use telex::backend::WaitFetchOptions;
 
     /// Run a statement on a short-lived admin connection (search_path = public), so schema
     /// DDL and `TRUNCATE` can use schema-qualified names regardless of the connection state.
@@ -1998,6 +1999,140 @@ mod postgres_fixture {
         }
     }
 
+    /// Busy recipients must not pay for a repair on every poll or history page.
+    /// Missing fanout from an incomplete restore is repaired by the owner's explicit init.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn postgres_wait_and_history_read_delivery_rows_without_repair() {
+        use telex::model::{HistoryOrder, HistoryQuery};
+
+        let Some(cfg) = pg_test_config("read-only delivery query test") else {
+            return;
+        };
+        let schema = sanitize_ident(&format!("telex_waitread_{}", unique_suffix())).unwrap();
+        init_owned_schema(&cfg, &schema).await;
+
+        let outcome: anyhow::Result<()> = async {
+            let address = "scan:w";
+            let owner = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            admin_exec(
+                &cfg,
+                &format!(
+                    "INSERT INTO {schema}.messages(to_addr, body, sent_at_ms, created_at_ms)
+                     SELECT '{address}',
+                            'history', g, g
+                     FROM generate_series(1, 20000) g;
+                     INSERT INTO {schema}.deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
+                     SELECT id, to_addr, created_at_ms, created_at_ms FROM {schema}.messages;"
+                ),
+            )
+            .await?;
+            let cc_msg = |to: &str| {
+                let mut msg = new_msg(to);
+                msg.cc = Some(address.to_string());
+                msg
+            };
+            let watermark = owner.insert_message(&cc_msg("other:1")).await?;
+            let direct = owner.insert_message(&new_msg(address)).await?;
+            let both = owner.insert_message(&cc_msg(address)).await?;
+            let live_cc = owner.insert_message(&cc_msg("other:2")).await?;
+            let consumed = owner.insert_message(&new_msg(address)).await?;
+            owner.mark_delivered(consumed.id, address, Some("test")).await?;
+            let legacy_direct = owner.insert_message(&new_msg(address)).await?;
+            let legacy_cc = owner.insert_message(&cc_msg("other:3")).await?;
+            admin_exec(
+                &cfg,
+                &format!(
+                    "DELETE FROM {schema}.deliveries
+                     WHERE recipient = '{address}' AND message_id IN ({}, {})",
+                    legacy_direct.id, legacy_cc.id
+                ),
+            )
+            .await?;
+            // Even a no-op INSERT fails on this connection, so the assertion is independent
+            // of query planner choices, statistics flush timing, and machine speed.
+            let mut read_cfg = cfg.clone();
+            read_cfg.options("-c default_transaction_read_only=on");
+            let reader = PgBackend::connect_with(read_cfg, Some(&schema)).await?;
+            let history = HistoryQuery {
+                recipient: Some(address.to_string()),
+                unresolved_only: false,
+                thread_id: None,
+                since_ms: None,
+                after_message_id: Some(direct.id - 1),
+                limit: 2,
+                order: HistoryOrder::Ascending,
+            };
+            for repaired in [false, true] {
+                if repaired {
+                    owner.repair_schema().await?;
+                } else {
+                    // Ordinary init on this already-current store must not write anything.
+                    reader.init_schema().await?;
+                }
+                for wake_on_cc in [false, true] {
+                    let candidates = reader
+                    .fetch_wait_candidates(
+                        address,
+                        WaitFetchOptions {
+                            wake_on_cc,
+                            cc_after_ms: watermark.created_at_ms,
+                        },
+                    )
+                    .await?;
+                    let mut expected = vec![(direct.id, false), (both.id, false)];
+                    if wake_on_cc {
+                        expected.push((live_cc.id, true));
+                    }
+                    if repaired {
+                        expected.push((legacy_direct.id, false));
+                        if wake_on_cc {
+                            expected.push((legacy_cc.id, true));
+                        }
+                    }
+                    assert_eq!(
+                        candidates
+                            .iter()
+                            .map(|candidate| (candidate.message.id, candidate.notification_only))
+                            .collect::<Vec<_>>(),
+                        expected,
+                        "wait candidates with wake_on_cc={wake_on_cc}, repaired={repaired}"
+                    );
+                }
+                let ids = reader
+                    .history_page(&history)
+                    .await?
+                    .into_iter()
+                    .map(|record| record.message.id)
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, [direct.id, both.id], "bounded recipient history");
+            }
+            let restored = reader
+                .history_page(&HistoryQuery {
+                    after_message_id: Some(live_cc.id),
+                    limit: 3,
+                    ..history
+                })
+                .await?;
+            assert_eq!(
+                restored.iter().map(|record| record.message.id).collect::<Vec<_>>(),
+                [consumed.id, legacy_direct.id, legacy_cc.id]
+            );
+            let receipt = restored[0].delivery.as_ref().unwrap();
+            assert!(receipt.consumed_at_ms.is_some());
+            assert_eq!(receipt.occupant.as_deref(), Some("test"));
+            assert_eq!(restored[1].delivery.as_ref().unwrap().consumed_at_ms, None);
+            let cc_delivery = restored[2].delivery.as_ref().unwrap();
+            assert_eq!(cc_delivery.consumed_at_ms, Some(cc_delivery.delivered_at_ms));
+            Ok(())
+        }
+        .await;
+
+        admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
+            .await
+            .expect("post-test schema drop");
+        outcome.expect("read-only delivery query scenario");
+    }
+
     /// The documented runtime-role grants cover every backend operation: the whole battery,
     /// with the owner setting each store up and a runtime role running the scenarios.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2087,9 +2222,19 @@ mod postgres_fixture {
     }
 
     /// Open two independent connections, force reverse-id commit order, and assert
-    /// `fetch_undelivered` sees the late lower id while a raw `id > <delivered>` cursor does not.
+    /// the holder and waiter see the late lower id while a raw `id > <delivered>` cursor does not.
     async fn out_of_order_commit_body(cfg: tokio_postgres::Config, schema: &str) {
         let addr = "reorder:pg";
+        let insert = "WITH sent AS (
+                         INSERT INTO messages(to_addr, body, sent_at_ms, created_at_ms)
+                         VALUES ($1, $2, 0, 0) RETURNING id
+                      )
+                      INSERT INTO deliveries(message_id, recipient, delivered_at_ms)
+                      SELECT id, $1, 0 FROM sent RETURNING message_id";
+        let wait_options = WaitFetchOptions {
+            wake_on_cc: false,
+            cc_after_ms: 0,
+        };
 
         // Connection A: BEGIN; insert the LOWER id; hold the transaction open (uncommitted, so the
         // row is invisible to every other connection).
@@ -2104,14 +2249,10 @@ mod postgres_fixture {
             .await
             .unwrap();
         let id_lower: i64 = ca
-            .query_one(
-                "INSERT INTO messages(to_addr, body, sent_at_ms, created_at_ms) \
-                 VALUES ($1,'lower',0,0) RETURNING id",
-                &[&addr],
-            )
+            .query_one(insert, &[&addr, &"lower"])
             .await
             .unwrap()
-            .get("id");
+            .get("message_id");
 
         // Connection B (auto-commit): insert the HIGHER id and commit it immediately.
         let (cb, cb_conn) = cfg
@@ -2125,14 +2266,10 @@ mod postgres_fixture {
             .await
             .unwrap();
         let id_higher: i64 = cb
-            .query_one(
-                "INSERT INTO messages(to_addr, body, sent_at_ms, created_at_ms) \
-                 VALUES ($1,'higher',0,0) RETURNING id",
-                &[&addr],
-            )
+            .query_one(insert, &[&addr, &"higher"])
             .await
             .unwrap()
-            .get("id");
+            .get("message_id");
         assert!(
             id_higher > id_lower,
             "B must allocate a higher id than A (got {id_higher} vs {id_lower})"
@@ -2143,6 +2280,12 @@ mod postgres_fixture {
         let backend = PgBackend::connect_with(cfg.clone(), Some(schema))
             .await
             .expect("connect backend");
+        let ready = backend
+            .fetch_wait_candidates(addr, wait_options)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].message.id, id_higher);
         let before: Vec<i64> = backend
             .fetch_undelivered(addr)
             .await
@@ -2166,6 +2309,12 @@ mod postgres_fixture {
         // Now A commits: the LOWER id becomes visible, committed *behind* the delivered higher id.
         ca.batch_execute("COMMIT").await.unwrap();
 
+        let ready = backend
+            .fetch_wait_candidates(addr, wait_options)
+            .await
+            .unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].message.id, id_lower);
         // THE FIX: the live holder's drain query returns the late lower id — no restart required.
         let undelivered: Vec<i64> = backend
             .fetch_undelivered(addr)
