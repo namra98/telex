@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::Type;
 use tokio_postgres::{GenericClient, IsolationLevel, Row, Transaction};
 
 use super::{
@@ -21,9 +22,9 @@ pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// Revision of the idempotent setup `init_schema` applies within `CURRENT_SCHEMA_VERSION`.
 /// A store whose version and recorded revision are both current skips the setup DDL entirely,
-/// so routine connects need no ownership privileges and take no schema locks. Bump this
-/// whenever that setup changes (objects, columns, indexes or one-time backfills) without a
-/// `CURRENT_SCHEMA_VERSION` bump, so stores marked current by an older build run it once more.
+/// so routine connects need no ownership privileges and take no schema locks. Bump this if
+/// current stores need to rerun setup (objects, columns, indexes or one-time backfills) without
+/// a `CURRENT_SCHEMA_VERSION` bump. Changes only to explicit owner repairs don't require a bump.
 /// The `schema_setup_changes_bump_the_setup_revision` test fingerprints the code between
 /// `schema-setup` markers to catch a setup change that forgot the bump. The recorded value is a
 /// decimal integer; changing that format needs a `CURRENT_SCHEMA_VERSION` bump.
@@ -853,36 +854,6 @@ async fn materialize_pending_delivery_rows_for_recipient(
     Ok(())
 }
 
-/// Wait-path materialization of missing direct delivery rows. The full recipient
-/// materialization above cannot use an index (its CC predicate unnests every message's `cc`),
-/// so it scans all of `messages` on every call; on a long-lived relay that made each wait poll
-/// cost grow with history until it exhausted the wait recovery grace. Primary wait candidates
-/// are only unconsumed rows, and CC rows are materialized already consumed, so the primary read
-/// needs only direct rows, which `messages_to_id_idx` bounds to this recipient's messages.
-/// Missing CC rows are not repaired here: no index bounds a CC match, and every Telex writer
-/// inserts CC delivery rows with the message, so only external writes can lack them; inbox,
-/// ack and history reads still run the full materialization.
-async fn materialize_pending_direct_delivery_rows_for_recipient(
-    client: &tokio_postgres::Client,
-    recipient: &str,
-) -> Result<()> {
-    client
-        .execute(
-            "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
-             SELECT m.id, $1, m.created_at_ms, NULL
-             FROM messages m
-             WHERE m.to_addr=$1
-               AND NOT EXISTS (
-                   SELECT 1 FROM deliveries d
-                   WHERE d.message_id=m.id AND d.recipient=$1
-               )
-             ON CONFLICT(message_id, recipient) DO NOTHING",
-            &[&recipient],
-        )
-        .await?;
-    Ok(())
-}
-
 async fn materialize_pending_delivery_rows_for_recipient_tx(
     tx: &Transaction<'_>,
     recipient: &str,
@@ -945,47 +916,57 @@ async fn backfill_existing_deliveries_consumed_once(
     Ok(())
 }
 
-async fn backfill_delivery_rows_once(client: &(impl GenericClient + Sync)) -> Result<()> {
-    let complete: bool = client
-        .query_one(
-            "SELECT EXISTS(
-                SELECT 1 FROM telex_schema_meta
-                WHERE key='delivery_backfill_v2_complete' AND value='1'
-             )",
-            &[],
-        )
-        .await?
-        .get(0);
-    if !complete {
-        client
-            .execute(
-                "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
+async fn backfill_delivery_rows(client: &(impl GenericClient + Sync), force: bool) -> Result<()> {
+    if !force {
+        let complete: bool = client
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM telex_schema_meta
+                    WHERE key='delivery_backfill_v2_complete' AND value='1'
+                 )",
+                &[],
+            )
+            .await?
+            .get(0);
+        if complete {
+            return Ok(());
+        }
+    }
+    client
+        .execute(
+            "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
              SELECT m.id, m.to_addr, m.created_at_ms, NULL
              FROM messages m
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM deliveries d WHERE d.message_id=m.id AND d.recipient=m.to_addr
+             )
              ON CONFLICT(message_id, recipient) DO NOTHING",
-                &[],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
              SELECT m.id, btrim(cc_addr), m.created_at_ms, m.created_at_ms
              FROM messages m
-             CROSS JOIN LATERAL unnest(string_to_array(COALESCE(m.cc, ''), ',')) AS cc_addr
-             WHERE btrim(cc_addr) <> '' AND btrim(cc_addr) <> m.to_addr
+             CROSS JOIN LATERAL unnest(string_to_array(m.cc, ',')) AS cc_addr
+             WHERE m.cc IS NOT NULL AND btrim(cc_addr) <> '' AND btrim(cc_addr) <> m.to_addr
+               AND NOT EXISTS (
+                   SELECT 1 FROM deliveries d
+                   WHERE d.message_id=m.id AND d.recipient=btrim(cc_addr)
+               )
              ON CONFLICT(message_id, recipient) DO NOTHING",
-                &[],
-            )
-            .await?;
-        client
-            .execute(
-                "INSERT INTO telex_schema_meta(key, value)
+            &[],
+        )
+        .await?;
+    client
+        .execute(
+            "INSERT INTO telex_schema_meta(key, value)
              VALUES ('delivery_backfill_v2_complete', '1')
              ON CONFLICT(key) DO UPDATE SET value='1'",
-                &[],
-            )
-            .await?;
-    }
+            &[],
+        )
+        .await?;
     Ok(())
 }
 
@@ -1552,7 +1533,7 @@ impl PgBackend {
         )
         .await?;
         backfill_existing_deliveries_consumed_once(&tx).await?;
-        backfill_delivery_rows_once(&tx).await?;
+        backfill_delivery_rows(&tx, force).await?;
         backfill_terminal_disposition_consumption_once(&tx).await?;
         raise_clock_hwm_to_existing_timestamps(&tx).await?;
         // schema-setup:end
@@ -2676,8 +2657,7 @@ impl Backend for PgBackend {
         let result: Result<Vec<WaitCandidate>> = async {
             let connection = self.candidate_client(progress).await?;
             let client = &connection.client;
-            progress.set(WaitFetchPhase::Materialization);
-            materialize_pending_direct_delivery_rows_for_recipient(client, address).await?;
+            // Send writes fanout rows atomically; schema setup backfills older stores.
             progress.set(WaitFetchPhase::PrimaryRead);
             let terminal = terminal_dispositions_sql_list();
             let primary_sql = format!(
@@ -2694,7 +2674,7 @@ impl Backend for PgBackend {
                  ORDER BY d.message_id"
             );
             let mut candidates: Vec<WaitCandidate> = client
-                .query(&primary_sql, &[&address])
+                .query_typed(&primary_sql, &[(&address, Type::TEXT)])
                 .await?
                 .into_iter()
                 .map(|row| {
@@ -2708,6 +2688,8 @@ impl Backend for PgBackend {
 
             if options.wake_on_cc {
                 progress.set(WaitFetchPhase::CcRead);
+                // CC fanout and backfill set consumed_at_ms = delivered_at_ms. Bounding
+                // consumed_at_ms lets the existing recipient/pending index skip old deliveries.
                 let cc_sql = format!(
                     "SELECT {MSG_COLS_M}, d.id AS delivery_id,
                             (SELECT version FROM application_state_version WHERE singleton=1)
@@ -2715,15 +2697,19 @@ impl Backend for PgBackend {
                      FROM deliveries d
                      JOIN messages m ON m.id=d.message_id
                      WHERE d.recipient=$1
-                       AND d.consumed_at_ms IS NOT NULL
+                       AND d.consumed_at_ms > $2
                        AND d.delivered_at_ms > $2
+                       AND m.to_addr <> $1
                        AND COALESCE((SELECT disp.state FROM dispositions disp
                                      WHERE disp.message_id=m.id AND disp.recipient=$1
                                      ORDER BY disp.id DESC LIMIT 1), '') NOT IN ({terminal})
                      ORDER BY d.message_id"
                 );
                 let cc_messages = client
-                    .query(&cc_sql, &[&address, &options.cc_after_ms])
+                    .query_typed(
+                        &cc_sql,
+                        &[(&address, Type::TEXT), (&options.cc_after_ms, Type::INT8)],
+                    )
                     .await?;
                 candidates.extend(cc_messages.into_iter().filter_map(|row| {
                     let message = map_message(&row);
@@ -2739,9 +2725,9 @@ impl Backend for PgBackend {
                         },
                     )
                 }));
+                candidates.sort_by_key(|candidate| candidate.message.id);
             }
 
-            candidates.sort_by_key(|candidate| candidate.message.id);
             Ok(candidates)
         }
         .await;
@@ -3854,9 +3840,6 @@ impl Backend for PgBackend {
         );
         let recipient = query.recipient.as_deref();
         let client = self.client().await?;
-        if let Some(recipient) = recipient {
-            materialize_pending_delivery_rows_for_recipient(&client, recipient).await?;
-        }
         let rows = client
             .query(
                 &sql,
@@ -4098,8 +4081,8 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Mutex;
 
-    /// Stores marked current skip setup until `SCHEMA_SETUP_REVISION` moves, so a setup change
-    /// without a bump never reaches them. Pins the revision to a fingerprint of the setup code.
+    /// Pins the revision to the setup code. Current stores skip routine setup until the revision
+    /// moves, but explicit owner repair always runs.
     #[test]
     fn schema_setup_changes_bump_the_setup_revision() {
         let (begin, end) = (
@@ -4120,7 +4103,7 @@ mod tests {
                 SCHEMA_SETUP_REVISION,
                 format!("{:016x}", fnv1a64(setup.as_bytes()))
             ),
-            (1, "792823437012cd6c".to_string()),
+            (1, "07861b03139589f8".to_string()),
             "Postgres schema setup changed. If existing stores need the change, bump \
              SCHEMA_SETUP_REVISION; then record the new revision and fingerprint here."
         );

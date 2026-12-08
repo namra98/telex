@@ -191,22 +191,22 @@ backend's already-resolved connection configuration, without another credential
 invocation. Every backend instance incurs this extra connection and setup cost,
 even if it never fetches candidates; this is not a per-wait connection pool.
 Waiters and push candidate readers clone its shared handle and pipeline their
-autocommit materialization and reads without holding the client mutex. This
-removes command/status mutex queueing from candidate materialization and reads,
-not from the entire timed attempt. Optional durable-clock and delivery-ownership
-proof still use the ordinary client inside that attempt and can queue behind
+autocommit reads without holding the client mutex. This removes command/status
+mutex queueing from candidate reads, not from the entire timed attempt.
+Optional durable-clock and delivery-ownership proof still use the ordinary
+client inside that attempt and can queue behind
 command/status work. Readers can also queue SQL on the shared candidate
 connection.
 
-The candidate fetch's `materialization` phase restores only missing direct
-delivery rows for the waiting address, bounded by the `messages(to_addr, id)`
-index; those are the only rows the primary read can return. It does not run the
-whole-recipient CC materialization used by inbox, ack and recipient history,
-whose CC predicate cannot use an index and scanned every message on each wake,
-so poll cost grew with relay history until fetches exhausted the recovery
-budget. Every Telex writer inserts CC delivery rows with the message, so a
-`--wake-on-cc` read misses only CC rows an external writer omitted; inbox, ack
-and history still repair those.
+Candidate fetches and recipient history read existing delivery rows without
+repairing them on each call. PostgreSQL sends create direct and CC delivery
+rows in the same transaction as the message; schema setup backfills old stores.
+The `(recipient, consumed_at_ms, message_id)` index supports both unread primary
+delivery lookups and recent CC lookups: CC rows are stored with matching
+delivery and consumption timestamps. Polling still checks delivery state, not
+a message-ID cursor, so a lower ID that commits late is not skipped. An owner
+can rerun the delivery backfill explicitly with `telex init` if rows are missing
+after a partial restore or manual SQL write.
 
 The unchanged recovery and idle deadlines bound the caller's await, not
 server-side SQL execution or lock waits. Dropping the timed fetch does not itself
@@ -218,9 +218,10 @@ resolves the profile's credentials afresh within the existing wait budget; a
 waiter queued behind that replacement reports `acquisition`, while its owner
 reports `credential` or `connect`. No credential retry policy or budget changes.
 Each attempt retains its current phase across cancellation: `acquisition`,
-`credential`, `connect` (including connection/session setup), `materialization`,
-`primary-read`, or `cc-read`. The surrounding optional clock and delivery-fence
-operations report `durable-clock` and `ownership-proof`; backends without finer
+`credential`, `connect` (including connection/session setup), `primary-read`,
+or `cc-read`. Older builds can also report `materialization`. The surrounding
+optional clock and delivery-fence operations report `durable-clock` and
+`ownership-proof`; backends without finer
 instrumentation report `candidate-read`. Exhaustion detail includes the phase
 and the 3,000 ms recovery budget, both in the error and the existing status
 `last_waiter_detail`. It identifies where the budget expired, not an auth/PIM

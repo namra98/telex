@@ -103,6 +103,13 @@ repairs any that are missing, and surfaces connection or permission errors early
 It needs `CREATE` on the database when the schema does not exist yet, `CREATE` on
 the schema, and ownership of its tables. Run it as the same owner every time.
 
+`telex init` also restores missing delivery rows. Waits and recipient history
+only read existing rows; if a partial restore omitted them, run `telex init`
+as the owner. Existing delivery rows and their acknowledgment state are kept.
+Restore the `deliveries` table along with `messages` to preserve acknowledgment
+state: a rebuilt primary delivery can be delivered again unless a terminal
+disposition suppresses it.
+
 On a store whose owner has run `telex init` with the current telex version,
 ordinary commands only read the recorded setup and run no DDL. Clients can then
 connect with a runtime role that has only these grants (replace `telex`,
