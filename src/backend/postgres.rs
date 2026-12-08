@@ -859,6 +859,9 @@ async fn materialize_pending_delivery_rows_for_recipient(
 /// cost grow with history until it exhausted the wait recovery grace. Primary wait candidates
 /// are only unconsumed rows, and CC rows are materialized already consumed, so the primary read
 /// needs only direct rows, which `messages_to_id_idx` bounds to this recipient's messages.
+/// Missing CC rows are not repaired here: no index bounds a CC match, and every Telex writer
+/// inserts CC delivery rows with the message, so only external writes can lack them; inbox,
+/// ack and history reads still run the full materialization.
 async fn materialize_pending_direct_delivery_rows_for_recipient(
     client: &tokio_postgres::Client,
     recipient: &str,
@@ -875,36 +878,6 @@ async fn materialize_pending_direct_delivery_rows_for_recipient(
                )
              ON CONFLICT(message_id, recipient) DO NOTHING",
             &[&recipient],
-        )
-        .await?;
-    Ok(())
-}
-
-/// Wait-path materialization of missing CC delivery rows that a wake-on-CC read could return:
-/// those rows are materialized with `delivered_at_ms = created_at_ms`, and the CC read only
-/// returns rows delivered after `after_ms`.
-async fn materialize_recent_cc_delivery_rows_for_recipient(
-    client: &tokio_postgres::Client,
-    recipient: &str,
-    after_ms: i64,
-) -> Result<()> {
-    client
-        .execute(
-            "INSERT INTO deliveries(message_id, recipient, delivered_at_ms, consumed_at_ms)
-             SELECT m.id, $1, m.created_at_ms, m.created_at_ms
-             FROM messages m
-             WHERE m.created_at_ms > $2
-               AND m.to_addr <> $1
-               AND EXISTS (
-                   SELECT 1 FROM unnest(string_to_array(COALESCE(m.cc, ''), ',')) AS cc_addr
-                   WHERE btrim(cc_addr) = $1
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM deliveries d
-                   WHERE d.message_id=m.id AND d.recipient=$1
-               )
-             ON CONFLICT(message_id, recipient) DO NOTHING",
-            &[&recipient, &after_ms],
         )
         .await?;
     Ok(())
@@ -2705,14 +2678,6 @@ impl Backend for PgBackend {
             let client = &connection.client;
             progress.set(WaitFetchPhase::Materialization);
             materialize_pending_direct_delivery_rows_for_recipient(client, address).await?;
-            if options.wake_on_cc {
-                materialize_recent_cc_delivery_rows_for_recipient(
-                    client,
-                    address,
-                    options.cc_after_ms,
-                )
-                .await?;
-            }
             progress.set(WaitFetchPhase::PrimaryRead);
             let terminal = terminal_dispositions_sql_list();
             let primary_sql = format!(
@@ -3889,6 +3854,9 @@ impl Backend for PgBackend {
         );
         let recipient = query.recipient.as_deref();
         let client = self.client().await?;
+        if let Some(recipient) = recipient {
+            materialize_pending_delivery_rows_for_recipient(&client, recipient).await?;
+        }
         let rows = client
             .query(
                 &sql,

@@ -2001,10 +2001,12 @@ mod postgres_fixture {
     /// Pull waiters fetch candidates on every wake. Materializing missing delivery rows there
     /// once scanned every message (the CC predicate cannot use an index), so poll cost grew with
     /// relay history until it exhausted the fixed wait recovery grace (`phase=materialization`).
-    /// The fetch must still restore rows a legacy writer left missing, without that scan.
+    /// The fetch must still restore direct rows a legacy writer left missing, without that scan,
+    /// in either wake mode; recipient history still repairs the legacy CC rows waits skip.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn postgres_wait_candidate_fetch_materializes_without_scanning_messages() {
         use telex::backend::WaitFetchOptions;
+        use telex::model::{HistoryOrder, HistoryQuery};
 
         let Some(cfg) = pg_test_config("wait materialization scan test") else {
             return;
@@ -2055,10 +2057,17 @@ mod postgres_fixture {
             .await?;
             let backend = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
             backend.ensure_address("scan:w", None, None, None).await?;
+            let cc_msg = |to: &str| {
+                let mut msg = new_msg(to);
+                msg.cc = Some("scan:w".to_string());
+                msg
+            };
+            // Writes advance the store clock, so each message has a later `created_at_ms`.
+            let watermark = backend.insert_message(&cc_msg("other:2")).await?;
             let direct = backend.insert_message(&new_msg("scan:w")).await?;
-            let mut cc = new_msg("other:2");
-            cc.cc = Some("scan:w".to_string());
-            let cc = backend.insert_message(&cc).await?;
+            let both = backend.insert_message(&cc_msg("scan:w")).await?;
+            let legacy_cc = backend.insert_message(&cc_msg("other:3")).await?;
+            let live_cc = backend.insert_message(&cc_msg("other:4")).await?;
             // A legacy writer stored these messages without delivery rows.
             admin_exec(
                 &cfg,
@@ -2066,65 +2075,86 @@ mod postgres_fixture {
                     "DELETE FROM {schema}.deliveries
                      WHERE recipient = 'scan:w' AND message_id IN ({}, {});
                      ANALYZE {schema}.messages; ANALYZE {schema}.deliveries;",
-                    direct.id, cc.id
+                    direct.id, legacy_cc.id
                 ),
             )
             .await?;
             drop(backend);
 
-            let waiter = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
-            let before = settled_scans(cfg.clone(), scans.clone(), -1).await?;
-            let primary = waiter
-                .fetch_wait_candidates(
-                    "scan:w",
-                    WaitFetchOptions {
-                        wake_on_cc: false,
-                        cc_after_ms: 0,
-                    },
-                )
-                .await?;
-            drop(waiter);
-            let after = settled_scans(cfg.clone(), scans.clone(), before.1).await?;
+            let mut fetches = Vec::new();
+            for wake_on_cc in [false, true] {
+                let waiter = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+                let before = settled_scans(cfg.clone(), scans.clone(), -1).await?;
+                let candidates = waiter
+                    .fetch_wait_candidates(
+                        "scan:w",
+                        WaitFetchOptions {
+                            wake_on_cc,
+                            cc_after_ms: watermark.created_at_ms,
+                        },
+                    )
+                    .await?;
+                drop(waiter);
+                let after = settled_scans(cfg.clone(), scans.clone(), before.1).await?;
+                fetches.push((wake_on_cc, candidates, before, after));
+            }
 
-            let cc_waiter = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
-            let with_cc = cc_waiter
-                .fetch_wait_candidates(
-                    "scan:w",
-                    WaitFetchOptions {
-                        wake_on_cc: true,
-                        cc_after_ms: cc.created_at_ms - 1,
-                    },
-                )
+            let reader = PgBackend::connect_with(cfg.clone(), Some(&schema)).await?;
+            let history = reader
+                .history_page(&HistoryQuery {
+                    recipient: Some("scan:w".to_string()),
+                    unresolved_only: false,
+                    thread_id: None,
+                    since_ms: None,
+                    after_message_id: Some(watermark.id - 1),
+                    limit: 100,
+                    order: HistoryOrder::Ascending,
+                })
                 .await?;
-            Ok((direct.id, cc.id, primary, before, after, with_cc))
+            let ids = (watermark.id, direct.id, both.id, legacy_cc.id, live_cc.id);
+            Ok((ids, fetches, history))
         }
         .await;
 
         admin_exec(&cfg, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE"))
             .await
             .expect("post-test schema drop");
-        let (direct_id, cc_id, primary, before, after, with_cc) =
+        let ((watermark_id, direct_id, both_id, legacy_cc_id, live_cc_id), fetches, history) =
             outcome.expect("wait materialization scenario");
+        for (wake_on_cc, candidates, before, after) in fetches {
+            let expected = if wake_on_cc {
+                // The watermark message is not after `cc_after_ms`; the legacy CC message has no
+                // delivery row because waits do not repair CC rows.
+                vec![(direct_id, false), (both_id, false), (live_cc_id, true)]
+            } else {
+                vec![(direct_id, false), (both_id, false)]
+            };
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(|candidate| (candidate.message.id, candidate.notification_only))
+                    .collect::<Vec<_>>(),
+                expected,
+                "wait candidates with wake_on_cc={wake_on_cc}"
+            );
+            assert!(
+                after.1 > before.1,
+                "the waiter's index scans were observed (wake_on_cc={wake_on_cc})"
+            );
+            assert_eq!(
+                after.0, before.0,
+                "fetching wait candidates must not sequentially scan messages \
+                 (wake_on_cc={wake_on_cc})"
+            );
+        }
+        let history_ids = history
+            .iter()
+            .map(|record| record.message.id)
+            .collect::<Vec<_>>();
         assert_eq!(
-            primary
-                .iter()
-                .map(|candidate| (candidate.message.id, candidate.notification_only))
-                .collect::<Vec<_>>(),
-            vec![(direct_id, false)],
-            "the legacy direct message is materialized as the only primary candidate"
-        );
-        assert!(after.1 > before.1, "the waiter's index scans were observed");
-        assert_eq!(
-            after.0, before.0,
-            "fetching wait candidates must not sequentially scan messages"
-        );
-        assert_eq!(
-            with_cc
-                .iter()
-                .map(|candidate| (candidate.message.id, candidate.notification_only))
-                .collect::<Vec<_>>(),
-            vec![(direct_id, false), (cc_id, true)],
-            "wake-on-CC still materializes a recent legacy CC delivery"
+            history_ids,
+            vec![watermark_id, direct_id, both_id, legacy_cc_id, live_cc_id],
+            "recipient history repairs the legacy CC delivery that waits skip"
         );
     }
 
