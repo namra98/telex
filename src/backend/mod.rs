@@ -5,7 +5,7 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::model::*;
 
@@ -137,12 +137,13 @@ pub struct WaitFetchOptions {
     pub cc_after_ms: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WaitFetchPhase {
     #[default]
     Acquisition,
     Credential,
     Connect,
+    ReconnectBackoff,
     Materialization,
     PrimaryRead,
     CcRead,
@@ -157,6 +158,7 @@ impl WaitFetchPhase {
             Self::Acquisition => "acquisition",
             Self::Credential => "credential",
             Self::Connect => "connect",
+            Self::ReconnectBackoff => "reconnect-backoff",
             Self::Materialization => "materialization",
             Self::PrimaryRead => "primary-read",
             Self::CcRead => "cc-read",
@@ -168,16 +170,36 @@ impl WaitFetchPhase {
 }
 
 /// Outlives a cancelled fetch future so its timeout can identify the unfinished phase.
-#[derive(Default)]
-pub struct WaitFetchProgress(Mutex<WaitFetchPhase>);
+pub struct WaitFetchProgress(Mutex<PhaseSource>);
+
+enum PhaseSource {
+    Own(WaitFetchPhase),
+    Following(Arc<WaitFetchProgress>),
+}
+
+impl Default for WaitFetchProgress {
+    fn default() -> Self {
+        Self(Mutex::new(PhaseSource::Own(WaitFetchPhase::default())))
+    }
+}
 
 impl WaitFetchProgress {
     pub fn set(&self, phase: WaitFetchPhase) {
-        *self.0.lock().unwrap() = phase;
+        *self.0.lock().unwrap() = PhaseSource::Own(phase);
+    }
+
+    /// Report a shared operation's live phase, such as a reconnect this attempt joined, until
+    /// the attempt sets its own phase again.
+    pub fn follow(&self, shared: Arc<WaitFetchProgress>) {
+        *self.0.lock().unwrap() = PhaseSource::Following(shared);
     }
 
     pub fn phase(&self) -> WaitFetchPhase {
-        *self.0.lock().unwrap()
+        let shared = match &*self.0.lock().unwrap() {
+            PhaseSource::Own(phase) => return *phase,
+            PhaseSource::Following(shared) => shared.clone(),
+        };
+        shared.phase()
     }
 }
 

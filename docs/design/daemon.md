@@ -178,12 +178,19 @@ in `daemon-core` acceptance.
 Active waits recover from structurally identified transient PostgreSQL connection
 failures without unregistering the station. Candidate fetch and the epoch
 heartbeat immediately before delivery share a bounded attempt. A stalled initial
-acquisition/query is bounded too. Recovery has a fixed 3,000 ms budget, with
-exponential delays starting at 50 ms and capped at 500 ms; failed attempts do not
-restart that budget. A successful attempt resets it for a later independent
-failure. The original finite wait deadline bounds every attempt and retry delay.
-If that deadline expires before or at the recovery deadline, the outcome is
-`Timeout`; otherwise exhausted recovery returns `BackendUnavailable`.
+acquisition/query is bounded too. Recovery has a 10,000 ms budget by default,
+with exponential delays starting at 50 ms and capped at 500 ms; failed attempts
+do not restart that budget. A successful attempt resets it for a later
+independent failure. The original finite wait deadline bounds every attempt and
+retry delay. If that deadline expires before or at the recovery deadline, the
+outcome is `Timeout`; otherwise exhausted recovery returns `BackendUnavailable`.
+
+The daemon reads `TELEX_WAIT_BACKEND_RECOVERY_GRACE_MS` when it starts and uses
+it as the recovery budget for every wait, clamped to 1,000 ms through 600,000 ms.
+An unset or unparsable value keeps the default. Set it in the environment of the
+process that starts the daemon; a running daemon keeps its value until it
+restarts. The budget also bounds each healthy fetch attempt, so values much
+shorter than the default can exhaust waits on a slow but working backend.
 
 PostgreSQL candidate fetches use one additional connection per backend, separate
 from the transactional command/status client. It is opened eagerly with the
@@ -198,21 +205,33 @@ proof still use the ordinary client inside that attempt and can queue behind
 command/status work. Readers can also queue SQL on the shared candidate
 connection.
 
-The unchanged recovery and idle deadlines bound the caller's await, not
-server-side SQL execution or lock waits. Dropping the timed fetch does not itself
-cancel already-submitted SQL or close the shared retained driver. Submitted work
-may continue after the caller times out and delay later work on that connection.
+The recovery and idle deadlines bound the caller's await, not server-side SQL
+execution or lock waits. Dropping the timed fetch does not itself cancel
+already-submitted SQL or close the shared retained driver. Submitted work may
+continue after the caller times out and delay later work on that connection.
 
-Only replacement of a closed candidate connection is serialized. Replacement
-resolves the profile's credentials afresh within the existing wait budget; a
-waiter queued behind that replacement reports `acquisition`, while its owner
-reports `credential` or `connect`. No credential retry policy or budget changes.
+A closed candidate connection is replaced by one background reconnect per
+backend. It resolves the profile's credentials afresh, and each attempt has its
+own 30-second bound instead of any wait's recovery budget. Waits join the
+reconnect in progress rather than starting their own. A wait whose budget
+expires leaves it running, so a reconnect slower than the budget still completes
+and the next wait finds the new connection. Otherwise a reconnect slower than
+the budget would be cancelled with each wait and never finish when waits are its
+only callers, as for pull stations. Transient failures retry with
+exponential backoff from 250 ms to at most 4 s, shortened by up to 20% jitter,
+whether or not a wait is still waiting, until a connection is installed or the
+backend is dropped. A permanent error such as an unreadable credential ends the
+reconnect and is reported to the waits that joined it; the next wait starts a new
+one. No credential retry policy changes.
+
 Each attempt retains its current phase across cancellation: `acquisition`,
 `credential`, `connect` (including connection/session setup), `materialization`,
-`primary-read`, or `cc-read`. The surrounding optional clock and delivery-fence
-operations report `durable-clock` and `ownership-proof`; backends without finer
-instrumentation report `candidate-read`. Exhaustion detail includes the phase
-and the 3,000 ms recovery budget, both in the error and the existing status
+`primary-read`, or `cc-read`. A wait that joined a reconnect reports its live
+phase: `credential`, `connect`, or `reconnect-backoff` between failed attempts.
+The surrounding optional clock and delivery-fence operations report
+`durable-clock` and `ownership-proof`; backends without finer instrumentation
+report `candidate-read`. Exhaustion detail includes the phase and the recovery
+budget in effect (`recovery_grace_ms`), both in the error and the existing status
 `last_waiter_detail`. It identifies where the budget expired, not an auth/PIM
 diagnosis or proof that that phase consumed the entire budget. Exit 7 still
 leaves the station registered and explicitly unattended with no live waiter.
@@ -224,8 +243,9 @@ reconnects with backoff; polling remains the delivery correctness path while the
 listener is unavailable. Listener loss alone does not end an otherwise working
 wait or disrupt a registered push station.
 
-This backend budget is independent of the CLI's `--reconnect-grace-ms`, which
-controls reconnecting to an existing daemon after IPC loss.
+This backend budget is independent of the CLI's `--reconnect-grace-ms`
+(`TELEX_RECONNECT_GRACE_MS`), which controls reconnecting to an existing daemon
+after IPC loss.
 
 #### Credential-command ownership during recovery
 

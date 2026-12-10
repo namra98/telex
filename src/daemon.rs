@@ -59,8 +59,15 @@ const RECENT_DELIVERY_HEALTH_GRACE_MS: i64 = 2 * 60 * 1000;
 const DEFAULT_RETENTION_WARN_ROWS: i64 = 100_000;
 const DEFAULT_IDLE_STATION_WARN: usize = 1_000;
 const DEFAULT_DEAF_WARN_MS: i64 = 2 * 60 * 1000;
-const WAIT_BACKEND_RECOVERY_GRACE: Duration =
-    Duration::from_millis(proto::DEFAULT_WAIT_RECONNECT_GRACE_MS);
+/// How long one wait may spend recovering from transient backend failures, including a slow
+/// reconnect, before it reports `BackendUnavailable` (exit 7). Separate from the CLI's IPC
+/// reconnect grace (`TELEX_RECONNECT_GRACE_MS`).
+pub const DEFAULT_WAIT_BACKEND_RECOVERY_GRACE: Duration = Duration::from_secs(10);
+/// Daemon environment override for the wait backend recovery grace, in milliseconds. Read when
+/// the daemon starts and clamped to 1 second through 10 minutes.
+pub const WAIT_BACKEND_RECOVERY_GRACE_ENV: &str = "TELEX_WAIT_BACKEND_RECOVERY_GRACE_MS";
+const MIN_WAIT_BACKEND_RECOVERY_GRACE: Duration = Duration::from_secs(1);
+const MAX_WAIT_BACKEND_RECOVERY_GRACE: Duration = Duration::from_secs(10 * 60);
 
 pub type Result<T> = std::result::Result<T, DaemonError>;
 
@@ -435,6 +442,8 @@ pub struct DaemonState {
     wait_fetch_delay_ms: AtomicU64,
     next_waiter_id: AtomicU64,
     recent_errors: Arc<Mutex<VecDeque<RecentErrorStatus>>>,
+    /// Per-wait backend recovery budget; see `DEFAULT_WAIT_BACKEND_RECOVERY_GRACE`.
+    wait_backend_recovery_grace: Duration,
     #[cfg(windows)]
     lifecycle_history: std::sync::OnceLock<lifecycle::History>,
     ended_sessions: Mutex<BTreeMap<SessionKey, EndedSessionRecord>>,
@@ -3264,6 +3273,7 @@ fn new_state(paths: DaemonPaths, instance_id: String, admin_cap: String) -> Daem
         wait_fetch_delay_ms: AtomicU64::new(0),
         next_waiter_id: AtomicU64::new(1),
         recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+        wait_backend_recovery_grace: wait_backend_recovery_grace_from_env(),
         #[cfg(windows)]
         lifecycle_history: std::sync::OnceLock::new(),
         ended_sessions: Mutex::new(BTreeMap::new()),
@@ -7154,6 +7164,7 @@ async fn wait_for_message_with_idle_ttl(
         }
     };
     let mut skipped_oversized_cc = BTreeSet::new();
+    let recovery_grace = state.wait_backend_recovery_grace;
     let mut backend_recovery_deadline: Option<Instant> = None;
     let mut backend_recovery_backoff = BACKOFF_INITIAL;
     'wait: loop {
@@ -7254,8 +7265,7 @@ async fn wait_for_message_with_idle_ttl(
             Ok((candidates, owns_epoch))
         };
         let attempt_started = Instant::now();
-        let recovery_limit =
-            backend_recovery_deadline.unwrap_or(attempt_started + WAIT_BACKEND_RECOVERY_GRACE);
+        let recovery_limit = backend_recovery_deadline.unwrap_or(attempt_started + recovery_grace);
         let fetch_deadline = deadline.map_or(recovery_limit, |wait_deadline| {
             recovery_limit.min(wait_deadline)
         });
@@ -7269,7 +7279,7 @@ async fn wait_for_message_with_idle_ttl(
             Err(_) => Err(crate::backend::retryable_backend_error(format!(
                 "backend {} phase timed out (recovery_grace_ms={})",
                 fetch_progress.phase().as_str(),
-                WAIT_BACKEND_RECOVERY_GRACE.as_millis()
+                recovery_grace.as_millis()
             ))),
         };
         if deadline.is_some_and(|wait_deadline| Instant::now() >= wait_deadline) {
@@ -7326,14 +7336,14 @@ async fn wait_for_message_with_idle_ttl(
                             "transient backend failure while fetching wait candidates for {address}; retrying: {detail}"
                         ),
                     );
-                    attempt_started + WAIT_BACKEND_RECOVERY_GRACE
+                    attempt_started + recovery_grace
                 });
                 if now >= recovery_deadline {
                     let detail = format!(
                         "backend recovery grace expired while fetching wait candidates for {address} \
                          (phase={}, recovery_grace_ms={}): {detail}",
                         fetch_progress.phase().as_str(),
-                        WAIT_BACKEND_RECOVERY_GRACE.as_millis()
+                        recovery_grace.as_millis()
                     );
                     let Some(response) = state.record_backend_exhaustion_if_current(
                         &current,
@@ -8340,6 +8350,25 @@ fn deaf_warn_threshold_ms() -> i64 {
         .unwrap_or(DEFAULT_DEAF_WARN_MS)
 }
 
+fn wait_backend_recovery_grace_from_env() -> Duration {
+    wait_backend_recovery_grace_from(
+        std::env::var(WAIT_BACKEND_RECOVERY_GRACE_ENV)
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn wait_backend_recovery_grace_from(raw: Option<&str>) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(|ms| {
+            Duration::from_millis(ms).clamp(
+                MIN_WAIT_BACKEND_RECOVERY_GRACE,
+                MAX_WAIT_BACKEND_RECOVERY_GRACE,
+            )
+        })
+        .unwrap_or(DEFAULT_WAIT_BACKEND_RECOVERY_GRACE)
+}
+
 #[cfg(all(test, feature = "sqlite"))]
 mod p3_tests {
     use super::*;
@@ -8347,6 +8376,10 @@ mod p3_tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// The recovery-semantics tests below were written against this budget, the production
+    /// default before it became 10 seconds; a shorter grace keeps exhaustion cases fast.
+    const TEST_WAIT_BACKEND_RECOVERY_GRACE: Duration = Duration::from_secs(3);
 
     fn test_state(label: &str) -> Arc<DaemonState> {
         let seq = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -8379,6 +8412,7 @@ mod p3_tests {
             wait_fetch_delay_ms: AtomicU64::new(0),
             next_waiter_id: AtomicU64::new(1),
             recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+            wait_backend_recovery_grace: TEST_WAIT_BACKEND_RECOVERY_GRACE,
             #[cfg(windows)]
             lifecycle_history: std::sync::OnceLock::new(),
             ended_sessions: Mutex::new(BTreeMap::new()),
@@ -14419,7 +14453,7 @@ mod p3_tests {
                 &store,
                 "s1",
                 "addr:a",
-                WAIT_BACKEND_RECOVERY_GRACE.as_millis() as u64,
+                state.wait_backend_recovery_grace.as_millis() as u64,
             ),
         )
         .await;
@@ -14465,13 +14499,40 @@ mod p3_tests {
             response,
             Response::Error { ref code, .. } if code == proto::ERROR_BACKEND_UNAVAILABLE
         ));
-        assert!(started.elapsed() >= WAIT_BACKEND_RECOVERY_GRACE);
+        assert!(started.elapsed() >= state.wait_backend_recovery_grace);
         assert!(started.elapsed() < Duration::from_secs(5));
         let status = state.status().await;
         assert_eq!(status.members.len(), 1);
         assert!(!status.members[0].idle);
         assert_eq!(status.members[0].live_waiters_count, 0);
         assert_eq!(status.members[0].last_waiter_exit_code, Some(7));
+    }
+
+    #[test]
+    fn wait_backend_recovery_grace_defaults_to_ten_seconds_and_accepts_an_override() {
+        assert_eq!(
+            wait_backend_recovery_grace_from(None),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            wait_backend_recovery_grace_from(Some(" 4500 ")),
+            Duration::from_millis(4_500)
+        );
+        assert_eq!(
+            wait_backend_recovery_grace_from(Some("0")),
+            MIN_WAIT_BACKEND_RECOVERY_GRACE
+        );
+        assert_eq!(
+            wait_backend_recovery_grace_from(Some(&u64::MAX.to_string())),
+            MAX_WAIT_BACKEND_RECOVERY_GRACE
+        );
+        for ignored in ["", "ten", "-1", "1.5"] {
+            assert_eq!(
+                wait_backend_recovery_grace_from(Some(ignored)),
+                DEFAULT_WAIT_BACKEND_RECOVERY_GRACE,
+                "{ignored:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -15340,6 +15401,16 @@ pub mod test_support {
         }
 
         pub fn with_protocol(label: &str, protocol_major: u16) -> Self {
+            Self::build(label, protocol_major, DEFAULT_WAIT_BACKEND_RECOVERY_GRACE)
+        }
+
+        /// A `TestDaemon` whose waits use `grace` as their backend recovery budget, as a daemon
+        /// started with `TELEX_WAIT_BACKEND_RECOVERY_GRACE_MS` would (without the clamp).
+        pub fn with_wait_backend_recovery_grace(label: &str, grace: Duration) -> Self {
+            Self::build(label, proto::PROTOCOL_MAJOR, grace)
+        }
+
+        fn build(label: &str, protocol_major: u16, wait_backend_recovery_grace: Duration) -> Self {
             let seq = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
             let root = Self::test_root(label, seq);
             std::fs::create_dir_all(root.join("stores")).expect("create test root");
@@ -15362,6 +15433,7 @@ pub mod test_support {
                 wait_fetch_delay_ms: AtomicU64::new(0),
                 next_waiter_id: AtomicU64::new(1),
                 recent_errors: Arc::new(Mutex::new(VecDeque::new())),
+                wait_backend_recovery_grace,
                 #[cfg(windows)]
                 lifecycle_history: std::sync::OnceLock::new(),
                 ended_sessions: Mutex::new(BTreeMap::new()),

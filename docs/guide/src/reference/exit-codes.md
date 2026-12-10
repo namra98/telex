@@ -14,7 +14,7 @@ detached task's reported exit code.
 | 4 | Daemon hung / no response after the `--timeout-ms + --hang-ms` watchdog | Re-arm, or restart the daemon if it repeats. |
 | 5 | Presence ended | Non-destructive reap. A live session should `attach` and `wait` again. |
 | 6 | Delivery quarantined | The daemon preserved but could not represent one historical delivery within the frame limit. Read and preserve `status.json.quarantine` (not `message.json`/`delivery.json`), do not ack it, then re-arm immediately; later deliveries can progress. |
-| 7 | Backend unavailable | Transient backend recovery exhausted its 3-second budget. Check `telex daemon status` and backend connectivity, then re-arm after recovery; the station remains registered. |
+| 7 | Backend unavailable | Transient backend recovery exhausted its budget (10 seconds by default). Check `telex daemon status` and backend connectivity, then re-arm after recovery; the station remains registered. |
 
 Exit 7 requires a recovery-aware CLI and a daemon that advertises the optional
 `wait-backend-recovery` capability. A legacy CLI receives `BackendUnavailable`
@@ -27,6 +27,12 @@ Transient query resets keep an eligible waiter armed. The original finite
 `--timeout-ms` deadline still wins, including when it coincides with the recovery
 deadline: exit `2`, not `7`. The backend budget is separate from
 `--reconnect-grace-ms`, which handles a lost daemon IPC connection.
+
+The daemon reads the backend budget from `TELEX_WAIT_BACKEND_RECOVERY_GRACE_MS`
+(milliseconds, 1000 to 600000) when it starts; set it where the daemon is
+started and restart the daemon to change it. A reconnect to PostgreSQL that
+outlasts one wait's budget keeps running in the daemon, so after exit 7 a
+re-armed wait can use the restored connection without a daemon restart.
 
 `wait` does not spawn a missing daemon; that is what `attach` is for. If a
 replacement daemon already exists, a `wait` can reconnect and re-register during

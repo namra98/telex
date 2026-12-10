@@ -55,10 +55,15 @@ poll intervals remain unchanged.
 `postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phases`
 requires a disposable loopback PostgreSQL server. It seeds synthetic retained
 history and uses a localhost TCP delay fixture to run three waiters alongside
-status for six members, with the production 3,000ms recovery grace unchanged.
-It also checks materialization, primary-read and connect exhaustion details and
-their status projection. The credential-cancellation contract separately checks
-credential-phase exhaustion and the shorter idle deadline. These are controlled
+status for six members, with a fixed 3,000 ms recovery grace (the production
+default is 10,000 ms). It also checks materialization, primary-read and connect
+exhaustion details and their status projection. After the connect exhaustion,
+the next wait must deliver by joining the reconnect that outlived the first
+wait. `postgres_slow_candidate_reconnect_completes_within_default_wait_grace`
+uses the same fixture to complete a 4.5-second reconnect within one wait at the
+default grace. The credential-reconnect contract separately checks
+credential-phase exhaustion, the shorter idle deadline, and a credential
+reconnect that completes after its wait gave up. These are controlled
 latency/cancellation proofs, not production-network or Entra measurements.
 
 ## Station-intent boundary coverage

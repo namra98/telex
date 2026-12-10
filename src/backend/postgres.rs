@@ -5,9 +5,9 @@
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
-use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
+use tokio::sync::{watch, Mutex as AsyncMutex, MutexGuard};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{GenericClient, IsolationLevel, Row, Transaction};
 
@@ -60,7 +60,7 @@ async fn commit_ack(tx: Transaction<'_>) -> Result<()> {
 pub struct PgBackend {
     connector: PgConnector,
     client: AsyncMutex<tokio_postgres::Client>,
-    wait_client: AsyncMutex<Arc<ManagedPgClient>>,
+    wait_client: Arc<SharedConnection<CandidateReconnect>>,
     release: Arc<PgReleaseClient>,
     notify_channel: String,
 }
@@ -119,6 +119,263 @@ impl Drop for ConnectionTaskGuard {
     }
 }
 
+/// Bounds one background candidate reconnect attempt, including credential resolution. A wait's
+/// recovery grace neither bounds nor cancels it, so a slow reconnect still completes for later
+/// waits.
+const CANDIDATE_RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
+const CANDIDATE_RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
+/// Below the default wait recovery grace, so a wait that joins during a backoff still sees the
+/// next attempt start within its grace.
+const CANDIDATE_RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(4);
+const CANDIDATE_RECONNECT_JITTER_PCT: u64 = 20;
+
+/// Delay before the next reconnect attempt after `consecutive_failures` failed ones. It doubles
+/// from `CANDIDATE_RECONNECT_BACKOFF_INITIAL` up to `CANDIDATE_RECONNECT_BACKOFF_MAX`, and jitter
+/// only shortens it, by up to `CANDIDATE_RECONNECT_JITTER_PCT` percent, so it never exceeds the cap.
+fn candidate_reconnect_backoff(consecutive_failures: u32, roll: u64) -> Duration {
+    let initial = CANDIDATE_RECONNECT_BACKOFF_INITIAL.as_millis() as u64;
+    let max = CANDIDATE_RECONNECT_BACKOFF_MAX.as_millis() as u64;
+    let exponent = consecutive_failures.saturating_sub(1).min(16);
+    let capped = initial.saturating_mul(1 << exponent).min(max);
+    let jitter = roll % (capped * CANDIDATE_RECONNECT_JITTER_PCT / 100 + 1);
+    Duration::from_millis(capped - jitter)
+}
+
+fn jitter_roll() -> u64 {
+    let mut bytes = [0u8; 8];
+    // A failed draw only loses the jitter, not the backoff.
+    match getrandom::getrandom(&mut bytes) {
+        Ok(()) => u64::from_le_bytes(bytes),
+        Err(_) => 0,
+    }
+}
+
+/// Opens a replacement for a [`SharedConnection`].
+#[async_trait]
+trait Reconnect: Send + Sync + 'static {
+    type Client: Send + Sync + 'static;
+
+    fn is_closed(client: &Self::Client) -> bool;
+
+    /// One attempt, reporting its phase. Transient connection errors are retried.
+    async fn connect(&self, phase: &WaitFetchProgress) -> Result<Self::Client>;
+}
+
+/// A connection shared by concurrent readers, replaced by at most one background task at a time.
+///
+/// Callers only wait for that task, so a caller that stops waiting, such as a wait whose recovery
+/// grace expired, does not cancel it. Each attempt is bounded by
+/// `CANDIDATE_RECONNECT_ATTEMPT_TIMEOUT`. Transient failures retry with capped, jittered backoff
+/// until a connection is installed, whether or not anyone is still waiting. A permanent failure
+/// ends the replacement and is reported to the callers waiting for it; the next caller starts a
+/// new one.
+struct SharedConnection<R: Reconnect> {
+    reconnect: Arc<R>,
+    state: std::sync::Mutex<SharedConnectionState<R::Client>>,
+}
+
+enum SharedConnectionState<C> {
+    Ready(Arc<C>),
+    Replacing(Arc<Replacement<C>>),
+    Closed,
+}
+
+struct Replacement<C> {
+    phase: Arc<WaitFetchProgress>,
+    events: watch::Receiver<ReplacementEvent<C>>,
+}
+
+enum ReplacementEvent<C> {
+    Started,
+    Retrying(WaitFetchPhase, Arc<anyhow::Error>),
+    Connected(Arc<C>),
+    Failed(WaitFetchPhase, Arc<anyhow::Error>),
+}
+
+impl<C> Clone for ReplacementEvent<C> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Started => Self::Started,
+            Self::Retrying(phase, error) => Self::Retrying(*phase, error.clone()),
+            Self::Connected(client) => Self::Connected(client.clone()),
+            Self::Failed(phase, error) => Self::Failed(*phase, error.clone()),
+        }
+    }
+}
+
+impl<R: Reconnect> SharedConnection<R> {
+    fn new(reconnect: R, connected: R::Client) -> Arc<Self> {
+        Arc::new(Self {
+            reconnect: Arc::new(reconnect),
+            state: std::sync::Mutex::new(SharedConnectionState::Ready(Arc::new(connected))),
+        })
+    }
+
+    async fn get(self: &Arc<Self>, progress: &WaitFetchProgress) -> Result<Arc<R::Client>> {
+        let replacement = {
+            let mut state = self.state.lock().unwrap();
+            match &*state {
+                SharedConnectionState::Ready(client) if !R::is_closed(client) => {
+                    return Ok(client.clone());
+                }
+                // Not joined if its task ended without a result, which only a panic does.
+                SharedConnectionState::Replacing(replacement)
+                    if replacement.events.has_changed().is_ok() =>
+                {
+                    replacement.clone()
+                }
+                _ => {
+                    let replacement = self.start_replacement();
+                    *state = SharedConnectionState::Replacing(replacement.clone());
+                    replacement
+                }
+            }
+        };
+        replacement.wait(progress).await
+    }
+
+    fn start_replacement(self: &Arc<Self>) -> Arc<Replacement<R::Client>> {
+        let (events, receiver) = watch::channel(ReplacementEvent::Started);
+        let replacement = Arc::new(Replacement {
+            phase: Arc::new(WaitFetchProgress::default()),
+            events: receiver,
+        });
+        tokio::spawn(Self::replace(
+            Arc::downgrade(self),
+            self.reconnect.clone(),
+            replacement.clone(),
+            events,
+        ));
+        replacement
+    }
+
+    async fn replace(
+        slot: Weak<Self>,
+        reconnect: Arc<R>,
+        replacement: Arc<Replacement<R::Client>>,
+        events: watch::Sender<ReplacementEvent<R::Client>>,
+    ) {
+        let mut failures = 0;
+        loop {
+            let attempt = tokio::time::timeout(
+                CANDIDATE_RECONNECT_ATTEMPT_TIMEOUT,
+                reconnect.connect(&replacement.phase),
+            )
+            .await;
+            let phase = replacement.phase.phase();
+            let error = match attempt {
+                Ok(Ok(client)) => {
+                    let client = Arc::new(client);
+                    if let Some(slot) = slot.upgrade() {
+                        slot.finish(&replacement, SharedConnectionState::Ready(client.clone()));
+                    }
+                    events.send_replace(ReplacementEvent::Connected(client));
+                    return;
+                }
+                Ok(Err(error)) if !is_transient_connection_error(&error) => {
+                    if let Some(slot) = slot.upgrade() {
+                        slot.finish(&replacement, SharedConnectionState::Closed);
+                    }
+                    events.send_replace(ReplacementEvent::Failed(phase, Arc::new(error)));
+                    return;
+                }
+                Ok(Err(error)) => error,
+                Err(_) => anyhow!(
+                    "candidate reconnect {} phase exceeded its {} ms attempt bound",
+                    phase.as_str(),
+                    CANDIDATE_RECONNECT_ATTEMPT_TIMEOUT.as_millis()
+                ),
+            };
+            failures += 1;
+            events.send_replace(ReplacementEvent::Retrying(phase, Arc::new(error)));
+            replacement.phase.set(WaitFetchPhase::ReconnectBackoff);
+            tokio::time::sleep(candidate_reconnect_backoff(failures, jitter_roll())).await;
+            // Stop once the backend is gone; a waiting caller keeps it alive.
+            if slot.strong_count() == 0 {
+                return;
+            }
+        }
+    }
+
+    fn finish(
+        &self,
+        replacement: &Arc<Replacement<R::Client>>,
+        next: SharedConnectionState<R::Client>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(&*state, SharedConnectionState::Replacing(current) if Arc::ptr_eq(current, replacement))
+        {
+            *state = next;
+        }
+    }
+}
+
+impl<C> Replacement<C> {
+    async fn wait(&self, progress: &WaitFetchProgress) -> Result<Arc<C>> {
+        progress.follow(self.phase.clone());
+        let mut events = self.events.clone();
+        // An attempt that failed before this caller joined is not its result.
+        let mut joined = true;
+        loop {
+            let event = events.borrow_and_update().clone();
+            match event {
+                ReplacementEvent::Connected(client) => return Ok(client),
+                ReplacementEvent::Failed(phase, error) => {
+                    progress.set(phase);
+                    return Err(anyhow!("{error:#}"));
+                }
+                ReplacementEvent::Retrying(phase, error) if !joined => {
+                    progress.set(phase);
+                    return Err(retryable_backend_error(format!("{error:#}")));
+                }
+                ReplacementEvent::Started | ReplacementEvent::Retrying(..) => {}
+            }
+            joined = false;
+            if events.changed().await.is_err() {
+                return Err(retryable_backend_error(
+                    "candidate reconnect ended without a result",
+                ));
+            }
+        }
+    }
+}
+
+/// Replaces the backend's candidate connection, resolving profile credentials afresh.
+struct CandidateReconnect {
+    connector: PgConnector,
+    release: Arc<PgReleaseClient>,
+}
+
+#[async_trait]
+impl Reconnect for CandidateReconnect {
+    type Client = ManagedPgClient;
+
+    fn is_closed(client: &ManagedPgClient) -> bool {
+        client.client.is_closed()
+    }
+
+    async fn connect(&self, phase: &WaitFetchProgress) -> Result<ManagedPgClient> {
+        match &self.connector {
+            PgConnector::Static { config, schema } => {
+                phase.set(WaitFetchPhase::Connect);
+                PgBackend::open_wait_client(config, schema.as_deref()).await
+            }
+            PgConnector::Profile(profile) => {
+                phase.set(WaitFetchPhase::Credential);
+                let (config, schema) = crate::profiles::pg_connect_config(profile)
+                    .await
+                    .context("resolving postgres candidate reconnect profile")?;
+                phase.set(WaitFetchPhase::Connect);
+                let replacement = PgBackend::open_wait_client(&config, schema.as_deref()).await?;
+                *self.release.connection.lock().await =
+                    (PgBackend::release_config(&config), schema);
+                Ok(replacement)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 enum PgConnector {
     Static {
         config: tokio_postgres::Config,
@@ -1236,20 +1493,23 @@ impl PgBackend {
         let wait_client = Self::open_wait_client(&config, schema).await?;
         let release_config = Self::release_config(&config);
         let notify_channel = notify_channel_for_schema(schema)?;
+        let connector = PgConnector::Static {
+            config,
+            schema: schema.map(str::to_string),
+        };
+        let release = Arc::new(PgReleaseClient {
+            client: AsyncMutex::new(None),
+            connection: AsyncMutex::new((release_config, schema.map(str::to_string))),
+            profile: None,
+            proactive_repair: false,
+            repairing: Arc::new(AtomicBool::new(false)),
+        });
+        let wait_client = Self::shared_candidate_client(&connector, &release, wait_client);
         Ok(Self {
-            connector: PgConnector::Static {
-                config,
-                schema: schema.map(str::to_string),
-            },
+            connector,
             client: AsyncMutex::new(client),
-            wait_client: AsyncMutex::new(Arc::new(wait_client)),
-            release: Arc::new(PgReleaseClient {
-                client: AsyncMutex::new(None),
-                connection: AsyncMutex::new((release_config, schema.map(str::to_string))),
-                profile: None,
-                proactive_repair: false,
-                repairing: Arc::new(AtomicBool::new(false)),
-            }),
+            wait_client,
+            release,
             notify_channel,
         })
     }
@@ -1278,20 +1538,36 @@ impl PgBackend {
             None
         };
         let notify_channel = notify_channel_for_schema(schema.as_deref())?;
-        let release_profile = profile.clone();
+        let release = Arc::new(PgReleaseClient {
+            client: AsyncMutex::new(release_client),
+            connection: AsyncMutex::new((release_config, schema)),
+            profile: Some(profile.clone()),
+            proactive_repair: prepare_release,
+            repairing: Arc::new(AtomicBool::new(false)),
+        });
+        let connector = PgConnector::Profile(profile);
+        let wait_client = Self::shared_candidate_client(&connector, &release, wait_client);
         Ok(Self {
-            connector: PgConnector::Profile(profile),
+            connector,
             client: AsyncMutex::new(client),
-            wait_client: AsyncMutex::new(Arc::new(wait_client)),
-            release: Arc::new(PgReleaseClient {
-                client: AsyncMutex::new(release_client),
-                connection: AsyncMutex::new((release_config, schema)),
-                profile: Some(release_profile),
-                proactive_repair: prepare_release,
-                repairing: Arc::new(AtomicBool::new(false)),
-            }),
+            wait_client,
+            release,
             notify_channel,
         })
+    }
+
+    fn shared_candidate_client(
+        connector: &PgConnector,
+        release: &Arc<PgReleaseClient>,
+        connected: ManagedPgClient,
+    ) -> Arc<SharedConnection<CandidateReconnect>> {
+        SharedConnection::new(
+            CandidateReconnect {
+                connector: connector.clone(),
+                release: release.clone(),
+            },
+            connected,
+        )
     }
 
     fn release_config(config: &tokio_postgres::Config) -> tokio_postgres::Config {
@@ -1405,31 +1681,13 @@ impl PgBackend {
 
     async fn candidate_client(&self, progress: &WaitFetchProgress) -> Result<Arc<ManagedPgClient>> {
         progress.set(WaitFetchPhase::Acquisition);
-        let mut client = self.wait_client.lock().await;
-        if client.client.is_closed() {
-            let replacement = match &self.connector {
-                PgConnector::Static { config, schema } => {
-                    progress.set(WaitFetchPhase::Connect);
-                    Self::open_wait_client(config, schema.as_deref()).await?
-                }
-                PgConnector::Profile(profile) => {
-                    progress.set(WaitFetchPhase::Credential);
-                    let (config, schema) = crate::profiles::pg_connect_config(profile)
-                        .await
-                        .context("resolving postgres candidate reconnect profile")?;
-                    progress.set(WaitFetchPhase::Connect);
-                    let replacement = Self::open_wait_client(&config, schema.as_deref()).await?;
-                    *self.release.connection.lock().await = (Self::release_config(&config), schema);
-                    replacement
-                }
-            };
-            *client = Arc::new(replacement);
-        }
+        // A closed connection is replaced in the background; callers join that replacement, and
+        // a caller that stops waiting leaves it running. No SQL holds the connection's lock.
+        let client = self.wait_client.get(progress).await?;
         if self.release.proactive_repair {
             self.schedule_release_repair();
         }
-        // Only connection replacement is serialized; no SQL holds this mutex.
-        Ok(client.clone())
+        Ok(client)
     }
 
     async fn client(&self) -> Result<MutexGuard<'_, tokio_postgres::Client>> {
@@ -4095,10 +4353,13 @@ impl Backend for PgBackend {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_wait_error, fnv1a64, run_bounded_release_repair, sanitize_ident,
-        terminal_dispositions_sql_list, ReleaseRepairGate, SCHEMA_SETUP_REVISION,
+        candidate_reconnect_backoff, classify_wait_error, fnv1a64, run_bounded_release_repair,
+        sanitize_ident, terminal_dispositions_sql_list, Reconnect, ReleaseRepairGate,
+        SharedConnection, CANDIDATE_RECONNECT_ATTEMPT_TIMEOUT, CANDIDATE_RECONNECT_BACKOFF_INITIAL,
+        CANDIDATE_RECONNECT_BACKOFF_MAX, SCHEMA_SETUP_REVISION,
     };
-    use crate::backend::is_retryable_backend_error;
+    use crate::backend::{is_retryable_backend_error, WaitFetchPhase, WaitFetchProgress};
+    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
@@ -4252,6 +4513,186 @@ mod tests {
             let classified = classify_wait_error(error);
             assert!(!is_retryable_backend_error(&classified), "{detail}");
             assert_eq!(format!("{classified:#}"), detail);
+        }
+    }
+
+    #[derive(Debug)]
+    struct FakeClient(AtomicBool);
+
+    #[derive(Clone, Copy)]
+    enum FakeAttempt {
+        Connect(Duration),
+        Refused,
+        Denied,
+        Stalled,
+    }
+
+    /// Scripted reconnect attempts that record when each one started.
+    #[derive(Clone, Default)]
+    struct FakeReconnect {
+        script: Arc<std::sync::Mutex<VecDeque<FakeAttempt>>>,
+        started: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl FakeReconnect {
+        fn new(script: impl IntoIterator<Item = FakeAttempt>) -> Self {
+            let fake = Self::default();
+            fake.script.lock().unwrap().extend(script);
+            fake
+        }
+
+        fn attempts(&self) -> Vec<tokio::time::Instant> {
+            self.started.lock().unwrap().clone()
+        }
+
+        fn disconnected(&self) -> Arc<SharedConnection<Self>> {
+            SharedConnection::new(self.clone(), FakeClient(AtomicBool::new(true)))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Reconnect for FakeReconnect {
+        type Client = FakeClient;
+
+        fn is_closed(client: &FakeClient) -> bool {
+            client.0.load(Ordering::Acquire)
+        }
+
+        async fn connect(&self, phase: &WaitFetchProgress) -> anyhow::Result<FakeClient> {
+            self.started
+                .lock()
+                .unwrap()
+                .push(tokio::time::Instant::now());
+            phase.set(WaitFetchPhase::Connect);
+            let attempt = self.script.lock().unwrap().pop_front();
+            match attempt.unwrap_or(FakeAttempt::Connect(Duration::ZERO)) {
+                FakeAttempt::Connect(delay) => {
+                    tokio::time::sleep(delay).await;
+                    Ok(FakeClient(AtomicBool::new(false)))
+                }
+                FakeAttempt::Refused => Err(anyhow::Error::new(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                ))
+                .context("connecting PostgreSQL candidate client")),
+                FakeAttempt::Denied => Err(anyhow::anyhow!(
+                    "reading password from env var TELEX_TEST_UNSET"
+                )),
+                FakeAttempt::Stalled => std::future::pending().await,
+            }
+        }
+    }
+
+    /// The regression: a reconnect slower than the wait grace used to be dropped with each wait
+    /// and restarted by the next one, so it never finished.
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_that_gives_up_leaves_the_shared_reconnect_running() {
+        let fake = FakeReconnect::new([FakeAttempt::Connect(Duration::from_millis(4_400))]);
+        let shared = fake.disconnected();
+        let started = tokio::time::Instant::now();
+
+        let gave_up = WaitFetchProgress::default();
+        let wait = tokio::time::timeout(Duration::from_secs(3), shared.get(&gave_up)).await;
+        assert!(wait.is_err(), "the reconnect outlasts this wait's grace");
+        assert_eq!(gave_up.phase(), WaitFetchPhase::Connect);
+
+        let (left, right) = (WaitFetchProgress::default(), WaitFetchProgress::default());
+        let (first, second) = tokio::join!(shared.get(&left), shared.get(&right));
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(started.elapsed(), Duration::from_millis(4_400));
+        let reused = shared.get(&WaitFetchProgress::default()).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        assert_eq!(fake.attempts().len(), 1, "one reconnect, never restarted");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reconnects_retry_in_the_background_within_the_backoff_caps() {
+        let fake = FakeReconnect::new(
+            std::iter::repeat_n(FakeAttempt::Refused, 8)
+                .chain([FakeAttempt::Connect(Duration::ZERO)]),
+        );
+        let shared = fake.disconnected();
+        let first = WaitFetchProgress::default();
+        let error = shared.get(&first).await.unwrap_err();
+        assert!(is_retryable_backend_error(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("connecting PostgreSQL candidate client"));
+        assert_eq!(first.phase(), WaitFetchPhase::Connect);
+
+        // Nobody waits from here on; the reconnect keeps going on its own.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let attempts = fake.attempts();
+        assert_eq!(attempts.len(), 9);
+        for (failures, pair) in (1..).zip(attempts.windows(2)) {
+            let ceiling = (CANDIDATE_RECONNECT_BACKOFF_INITIAL * 2u32.pow(failures - 1))
+                .min(CANDIDATE_RECONNECT_BACKOFF_MAX);
+            let delay = pair[1] - pair[0];
+            assert!(
+                delay <= ceiling && delay >= ceiling * 4 / 5,
+                "delay {delay:?} after failure {failures} is outside {ceiling:?} minus jitter"
+            );
+        }
+        let connected = shared.get(&WaitFetchProgress::default()).await.unwrap();
+        assert!(!connected.0.load(Ordering::Acquire));
+        assert_eq!(
+            fake.attempts().len(),
+            9,
+            "the next caller reuses that connection"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_permanent_reconnect_failure_is_reported_and_not_retried() {
+        let fake = FakeReconnect::new([FakeAttempt::Denied]);
+        let shared = fake.disconnected();
+        let error = shared.get(&WaitFetchProgress::default()).await.unwrap_err();
+        assert!(!is_retryable_backend_error(&error));
+        assert!(
+            format!("{error:#}").contains("TELEX_TEST_UNSET"),
+            "{error:#}"
+        );
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(fake.attempts().len(), 1);
+        shared.get(&WaitFetchProgress::default()).await.unwrap();
+        assert_eq!(
+            fake.attempts().len(),
+            2,
+            "the next caller starts a new reconnect"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_reconnect_attempt_is_bounded_and_retried() {
+        let fake = FakeReconnect::new([FakeAttempt::Stalled]);
+        let shared = fake.disconnected();
+        let started = tokio::time::Instant::now();
+        let error = shared.get(&WaitFetchProgress::default()).await.unwrap_err();
+        assert!(is_retryable_backend_error(&error));
+        assert!(format!("{error:#}").contains("attempt bound"), "{error:#}");
+        assert_eq!(started.elapsed(), CANDIDATE_RECONNECT_ATTEMPT_TIMEOUT);
+        shared.get(&WaitFetchProgress::default()).await.unwrap();
+        assert_eq!(fake.attempts().len(), 2);
+    }
+
+    #[test]
+    fn candidate_reconnect_backoff_doubles_and_jitter_never_exceeds_the_cap() {
+        let ceilings = [250, 500, 1_000, 2_000, 4_000, 4_000];
+        for (failures, ceiling) in (1..).zip(ceilings) {
+            let ceiling = Duration::from_millis(ceiling);
+            assert_eq!(candidate_reconnect_backoff(failures, 0), ceiling);
+            for roll in [1, 37, u64::MAX / 3, u64::MAX] {
+                let delay = candidate_reconnect_backoff(failures, roll);
+                assert!(
+                    delay <= ceiling && delay >= ceiling * 4 / 5,
+                    "{failures}: {delay:?}"
+                );
+            }
+        }
+        for failures in [7, 64, u32::MAX] {
+            for roll in [0, u64::MAX] {
+                assert!(
+                    candidate_reconnect_backoff(failures, roll) <= CANDIDATE_RECONNECT_BACKOFF_MAX
+                );
+            }
         }
     }
 

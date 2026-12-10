@@ -13,6 +13,7 @@ use telex::application_client::{
 use telex::backend::postgres::{make_tls, sanitize_ident, PgBackend};
 use telex::backend::Backend;
 use telex::daemon::test_support::{registered_epoch, send_request, TestDaemon};
+use telex::daemon::DEFAULT_WAIT_BACKEND_RECOVERY_GRACE;
 use telex::daemon_ipc::{self as proto, Request, Response, WatchPidSpec};
 use telex::model::{
     now_ms, ApplicationMessageOperation, ApplicationOperationBegin, ApplicationRecordScope,
@@ -2565,10 +2566,10 @@ impl Drop for CredentialReconnectFixture {
 }
 
 #[tokio::test]
-async fn postgres_reconnect_credential_cancellation_preserves_wait_budget_and_membership() {
+async fn postgres_credential_reconnect_outlives_wait_budget_and_preserves_membership() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let Some(url) = pg_url_or_skip(
-        "postgres_reconnect_credential_cancellation_preserves_wait_budget_and_membership",
+        "postgres_credential_reconnect_outlives_wait_budget_and_preserves_membership",
     ) else {
         return;
     };
@@ -2636,7 +2637,10 @@ async fn postgres_reconnect_credential_cancellation_preserves_wait_budget_and_me
     )
     .unwrap();
     std::env::set_var("TELEX_CONFIG", &config_path);
-    let daemon = TestDaemon::new("pg-credential-reconnect");
+    let daemon = TestDaemon::with_wait_backend_recovery_grace(
+        "pg-credential-reconnect",
+        Duration::from_secs(3),
+    );
     let (epoch, owner) = registered_epoch(&daemon, &store_key, "pull", "addr:pull").await;
     let healthy_store = daemon.store_key("credential-healthy-store");
     registered_epoch(&daemon, &healthy_store, "healthy", "addr:healthy").await;
@@ -2745,6 +2749,30 @@ async fn postgres_reconnect_credential_cancellation_preserves_wait_budget_and_me
             );
             assert!(started.elapsed() < Duration::from_millis(3_500));
         }
+        // The wait gave up, but the reconnect it started still holds its credential invocation.
+        assert!(
+            !profiles::credential_command_obligations().is_empty(),
+            "the credential reconnect ended with the wait"
+        );
+        std::fs::remove_file(&delay).unwrap();
+        // With no caller waiting, that reconnect still completes and replaces the connection.
+        let reconnect_deadline = Instant::now() + Duration::from_secs(5);
+        while control
+            .query(
+                "SELECT pid FROM pg_stat_activity WHERE application_name=$1 AND pid<>$2 \
+             AND query NOT LIKE 'LISTEN telex_messages_%'",
+                &[&format!("{application_name}-wait"), &pid],
+            )
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(
+                Instant::now() < reconnect_deadline,
+                "the candidate reconnect did not outlive the wait"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let cleanup_deadline = Instant::now() + Duration::from_millis(3_500);
         while !profiles::credential_command_obligations().is_empty() {
             assert!(
@@ -2753,8 +2781,6 @@ async fn postgres_reconnect_credential_cancellation_preserves_wait_budget_and_me
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // The rescue condition remains set until production scope cleanup and join complete.
-        std::fs::remove_file(&delay).unwrap();
         let status = daemon.status().await;
         assert_eq!(status.members.len(), 2);
         let pull = status
@@ -2785,7 +2811,7 @@ async fn postgres_reconnect_credential_cancellation_preserves_wait_budget_and_me
                 },
             )
             .await
-            .expect("restore the candidate connection after credential cleanup");
+            .expect("the replaced candidate connection serves fetches");
     }
     assert!(matches!(
         daemon
@@ -2871,7 +2897,8 @@ async fn postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phas
     )
     .unwrap();
     std::env::set_var("TELEX_CONFIG", &config_path);
-    let daemon = TestDaemon::new("candidate-latency");
+    let daemon =
+        TestDaemon::with_wait_backend_recovery_grace("candidate-latency", Duration::from_secs(3));
     for i in 0..6 {
         registered_epoch(&daemon, &store, &format!("s{i}"), &format!("addr:case{i}")).await;
     }
@@ -2882,6 +2909,7 @@ async fn postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phas
              INSERT INTO messages(id,to_addr,cc,body,sent_at_ms,created_at_ms)
              SELECT i,'history:'||i,CASE WHEN i<=1199 THEN 'history:cc' ELSE NULL END,
                     repeat('x',1100),i,i FROM generate_series(1,4190) AS i;
+             SELECT setval(pg_get_serial_sequence('messages','id'),4190);
              INSERT INTO deliveries(message_id,recipient,delivered_at_ms,consumed_at_ms)
              SELECT id,to_addr,created_at_ms,created_at_ms FROM messages;
              INSERT INTO deliveries(message_id,recipient,delivered_at_ms,consumed_at_ms)
@@ -2894,7 +2922,7 @@ async fn postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phas
     .await
     .unwrap();
 
-    // Reproduce the isolated three-waiter/status regression without changing production grace.
+    // Reproduce the isolated three-waiter/status regression at a fixed 3,000 ms grace.
     proxy.set_delay(70);
     let status = {
         let daemon = daemon.clone();
@@ -2966,7 +2994,8 @@ async fn postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phas
             serde_json::json!("unattended")
         );
     }
-    proxy.set_connect_delay(5_700);
+    // A reconnect slower than the grace, about as slow as an Entra token plus TLS at 285 ms RTT.
+    proxy.set_connect_delay(4_500);
     let pids = blocker
         .query(
             "SELECT pid FROM pg_stat_activity WHERE application_name=$1",
@@ -3002,8 +3031,176 @@ async fn postgres_candidate_waits_do_not_queue_behind_status_and_report_sql_phas
         .as_deref()
         .unwrap()
         .contains("phase=connect"));
+    // That wait gave up, but its reconnect did not. Every new connection still takes 4.5 s, so
+    // the next wait can deliver within its 3 s grace only by joining the first reconnect.
+    let id = match daemon
+        .request(send_request(
+            &store,
+            "s0",
+            Some("addr:case0"),
+            "addr:case0",
+            None,
+            "after the slow reconnect",
+        ))
+        .await
+    {
+        Response::Sent { receipt } => receipt.id,
+        other => panic!("send after reconnect exhaustion: {other:?}"),
+    };
+    let response = daemon.wait(&store, "s0", "addr:case0", 10_000).await;
+    assert!(
+        matches!(response, Response::Message { id: delivered, .. } if delivered == id),
+        "{response:?}"
+    );
+    assert_eq!(
+        blocker
+            .query(
+                "SELECT pid FROM pg_stat_activity WHERE application_name=$1",
+                &[&format!("candidate-{unique}-wait")],
+            )
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "exactly one replacement candidate connection"
+    );
     proxy.assert_running();
     drop(blocker);
+    driver.abort();
+    admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+    drop(fixture);
+    std::fs::remove_dir_all(config_path.parent().unwrap()).unwrap();
+}
+
+/// A candidate reconnect slower than the former fixed 3 s grace (4.5 s, about an Entra token plus
+/// TLS at 285 ms RTT) completes within one wait at the default grace.
+#[tokio::test]
+async fn postgres_slow_candidate_reconnect_completes_within_default_wait_grace() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let Some(url) =
+        pg_url_or_skip("postgres_slow_candidate_reconnect_completes_within_default_wait_grace")
+    else {
+        return;
+    };
+    let cfg = pg_config(&url);
+    let host = match cfg.get_hosts().first().expect("PostgreSQL test host") {
+        tokio_postgres::config::Host::Tcp(host) => host.clone(),
+        #[cfg(unix)]
+        tokio_postgres::config::Host::Unix(_) => panic!("latency fixture requires loopback TCP"),
+    };
+    let proxy =
+        pg_latency_proxy::PgLatencyProxy::start(host, *cfg.get_ports().first().unwrap_or(&5432))
+            .await;
+    let unique = format!("{}_{}", std::process::id(), now_ms());
+    let schema = sanitize_ident(&format!("telex_slow_reconnect_{unique}")).unwrap();
+    let application_name = format!("slow-reconnect-{unique}");
+    let secret_name = format!("TELEX_TEST_SLOW_RECONNECT_{unique}");
+    let config_path = write_temp_config("slow-reconnect", &ConfigFile::default());
+    let fixture = CredentialReconnectFixture {
+        previous_config: std::env::var_os("TELEX_CONFIG"),
+        previous_secret: std::env::var_os(&secret_name),
+        secret_name: secret_name.clone(),
+        delay: config_path.parent().unwrap().join("unused-delay"),
+    };
+    std::env::set_var(
+        &secret_name,
+        std::str::from_utf8(cfg.get_password().unwrap_or(b"local-test-placeholder")).unwrap(),
+    );
+    let quote = |value: &str| value.replace('\\', "\\\\").replace('\'', "\\'");
+    let profile = BackendProfile {
+        kind: "postgres".into(),
+        path: None,
+        url: Some(format!(
+            "host=127.0.0.1 port={} user='{}' dbname='{}' sslmode=disable application_name={application_name}",
+            proxy.port,
+            quote(cfg.get_user().unwrap()),
+            quote(cfg.get_dbname().unwrap_or("postgres")),
+        )),
+        auth: Some("password".into()),
+        password_env: Some(secret_name),
+        password_command: None,
+        schema: Some(schema.clone()),
+        entra_cred: None,
+        entra_scope: None,
+    };
+    let store = profiles::store_key(&profile, None);
+    std::fs::write(
+        &config_path,
+        toml::to_string(&ConfigFile {
+            default: Some("slow-reconnect".into()),
+            backends: BTreeMap::from([("slow-reconnect".into(), profile)]),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    std::env::set_var("TELEX_CONFIG", &config_path);
+    let daemon = TestDaemon::new("slow-reconnect");
+    registered_epoch(&daemon, &store, "s0", "addr:slow").await;
+    let id = match daemon
+        .request(send_request(
+            &store,
+            "s0",
+            Some("addr:slow"),
+            "addr:slow",
+            None,
+            "after a slow reconnect",
+        ))
+        .await
+    {
+        Response::Sent { receipt } => receipt.id,
+        other => panic!("send before the slow reconnect: {other:?}"),
+    };
+
+    let (control, connection) = cfg.connect(make_tls().unwrap()).await.unwrap();
+    let driver = tokio::spawn(connection);
+    let pids = control
+        .query(
+            "SELECT pid FROM pg_stat_activity WHERE application_name=$1",
+            &[&format!("{application_name}-wait")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pids.len(),
+        1,
+        "target exactly the owned candidate connection"
+    );
+    let pid: i32 = pids[0].get(0);
+    proxy.set_connect_delay(4_500);
+    assert!(control
+        .query_one("SELECT pg_terminate_backend($1)", &[&pid])
+        .await
+        .unwrap()
+        .get::<_, bool>(0));
+    let closed_by = Instant::now() + Duration::from_secs(2);
+    while !control
+        .query("SELECT pid FROM pg_stat_activity WHERE pid=$1", &[&pid])
+        .await
+        .unwrap()
+        .is_empty()
+    {
+        assert!(
+            Instant::now() < closed_by,
+            "candidate connection did not close"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let started = Instant::now();
+    let response = daemon.wait(&store, "s0", "addr:slow", 30_000).await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(response, Response::Message { id: delivered, .. } if delivered == id),
+        "{response:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(4_500) && elapsed < DEFAULT_WAIT_BACKEND_RECOVERY_GRACE,
+        "delivered after {elapsed:?}"
+    );
+    proxy.assert_running();
+    drop(control);
     driver.abort();
     admin_exec(&cfg, &format!("DROP SCHEMA {schema} CASCADE"))
         .await

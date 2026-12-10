@@ -116,7 +116,8 @@ map the harness's own session id for you. Telex fails closed rather than guessin
    Older CLIs report the same `BackendUnavailable` detail through exit 1;
    daemon terminal code 7 does not prove the old process exited 7. With an older
    daemon, existing errors remain unchanged. Backend recovery is bounded to
-   three seconds and never extends a finite wait's original deadline; timeout
+   ten seconds by default (`TELEX_WAIT_BACKEND_RECOVERY_GRACE_MS` on the daemon)
+   and never extends a finite wait's original deadline; timeout
    wins as exit 2. `--reconnect-grace-ms` controls IPC reconnect, not this budget.
 
 3. After reading the delivered JSON, explicitly ack it, then apply the workflow

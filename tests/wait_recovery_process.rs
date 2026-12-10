@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use telex::backend::postgres::make_tls;
+use telex::daemon::WAIT_BACKEND_RECOVERY_GRACE_ENV;
 use telex::daemon_ipc::{Request, Response, CAP_WAIT_BACKEND_RECOVERY};
 use telex::profiles::{BackendProfile, ConfigFile};
 
@@ -679,6 +680,11 @@ async fn postgres_wait_recovery_historical_and_current_process_outcomes() {
 
     for legacy in [true, false] {
         let mut fixture = Fixture::new(legacy, &url, password);
+        // The daemon process reads this at startup. At the 10 s default, the 8 s waits below
+        // would time out (exit 2) before recovery exhausts.
+        fixture
+            .env
+            .insert(WAIT_BACKEND_RECOVERY_GRACE_ENV.into(), "3000".into());
         fixture.start();
         let control_dir = fixture.root.join("timeout");
         let control_path = control_dir.to_str().unwrap();
@@ -728,6 +734,12 @@ async fn postgres_wait_recovery_historical_and_current_process_outcomes() {
         );
         let artifacts: Value =
             serde_json::from_slice(&fs::read(out_dir.join("status.json")).unwrap()).unwrap();
+        assert!(
+            artifacts["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("recovery_grace_ms=3000")),
+            "{artifacts}"
+        );
         assert_eq!(
             artifacts["outcome"],
             if legacy {
